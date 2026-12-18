@@ -26,7 +26,7 @@ const (
 )
 
 func (r *Registry) WritePrometheus(dst io.Writer) (err error) {
-	buf := r.exportFamilies(r.snapshotFamilies())
+	buf := r.exportFamilies(r.loadFamilies())
 	if len(buf) == 0 {
 		return nil
 	}
@@ -36,7 +36,7 @@ func (r *Registry) WritePrometheus(dst io.Writer) (err error) {
 	return err
 }
 
-func (r *Registry) exportFamilies(families []metricFamily) (buf []byte) {
+func (r *Registry) exportFamilies(families []registeredFamily) (buf []byte) {
 	lastSize := r.lastExportSize.Load()
 
 	buf = make([]byte, 0, lastSize+lastSize/exportReserveFactor)

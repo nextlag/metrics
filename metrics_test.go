@@ -2052,10 +2052,10 @@ func TestErrorsNameMetricAndLabel(t *testing.T) {
 		t.Run(test.name, func(tt *testing.T) {
 			tt.Parallel()
 
-			var metricErr metrics.MetricError
-
 			err := test.run()
-			if errors.As(err, &metricErr) && metricErr == test.expected {
+			metricErr, isMatched := errors.AsType[metrics.MetricError](err)
+
+			if isMatched && metricErr == test.expected {
 				if err.Error() == test.text {
 					return
 				}
@@ -2458,6 +2458,16 @@ func TestPusherLifecycle(t *testing.T) {
 			run: runPushOnDemand,
 		},
 		{
+			name:   "failed_shutdown_can_be_retried",
+			adjust: func(gateway *testGateway, _ *metrics.PushConfig) { gateway.status = http.StatusServiceUnavailable },
+			run:    runShutdownRetry,
+		},
+		{
+			name:   "slow_receiver_does_not_prolong_shutdown",
+			adjust: func(gateway *testGateway, _ *metrics.PushConfig) { gateway.delay = 4 * time.Second },
+			run:    runShutdownWithPendingTick,
+		},
+		{
 			name: "repeated_shutdown_pushes_once",
 			run:  runRepeatedShutdown,
 		},
@@ -2572,9 +2582,8 @@ func runBackgroundErrors(st *testing.T, gateway *testGateway, pusher *metrics.Pu
 func assertPushStatusError(st *testing.T, err error, expected metrics.PushStatusError) {
 	st.Helper()
 
-	var statusErr metrics.PushStatusError
-
-	if errors.As(err, &statusErr) && statusErr == expected {
+	statusErr, isMatched := errors.AsType[metrics.PushStatusError](err)
+	if isMatched && statusErr == expected {
 		if err.Error() == "push request failed\nstatus 400: \"reply\"" {
 			return
 		}
@@ -2617,6 +2626,51 @@ func runRepeatedShutdown(st *testing.T, gateway *testGateway, pusher *metrics.Pu
 	gateway.assertRequests(st, expectPush("1"))
 }
 
+func runShutdownRetry(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, jobs *metrics.Counter) {
+	st.Helper()
+
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), metrics.ErrPushRequest)
+
+	gateway.status = http.StatusOK
+
+	jobs.Inc()
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
+	gateway.assertRequests(st, expectPush("1"), expectPush("2"))
+}
+
+func runShutdownWithPendingTick(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, _ *metrics.Counter) {
+	st.Helper()
+
+	const (
+		attemptCount = 20
+		pushInterval = time.Second
+	)
+
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
+
+	config := newTestPushConfig(gateway)
+
+	config.Interval = pushInterval
+
+	for range attemptCount {
+		next, err := metrics.NewPusher(st.Context(), metrics.NewRegistry(), config)
+		if err != nil {
+			st.Fatalf("NewPusher: %v", err)
+		}
+
+		time.Sleep(pushInterval + pushInterval/2)
+
+		startTime := time.Now()
+
+		assertErrorIs(st, next.OnShutdown(st.Context()), nil)
+
+		if time.Since(startTime) > 2*testPushTimeout {
+			st.Fatalf("shutdown took %v, want at most two timeouts", time.Since(startTime))
+		}
+	}
+}
+
 func runShutdownCanceledAfterStop(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, _ *metrics.Counter) {
 	st.Helper()
 
@@ -2644,7 +2698,10 @@ func runShutdownCanceledAfterStop(st *testing.T, gateway *testGateway, pusher *m
 
 	for range attemptCount {
 		next, err := metrics.NewPusher(st.Context(), metrics.NewRegistry(), config)
-		assertErrorIs(st, err, nil)
+		if err != nil {
+			st.Fatalf("NewPusher: %v", err)
+		}
+
 		assertCanceledPush(next)
 	}
 }
@@ -2789,8 +2846,6 @@ func TestPusherConfigValidation(t *testing.T) {
 			config := newTestPushConfig(&testGateway{})
 			test.spoil(&config)
 
-			var configErr metrics.PushConfigError
-
 			_, err := metrics.NewPusher(tt.Context(), metrics.NewRegistry(), config)
 			assertErrorIs(tt, err, metrics.ErrInvalidPushConfig)
 
@@ -2798,7 +2853,8 @@ func TestPusherConfigValidation(t *testing.T) {
 				tt.Fatalf("err = %v leaked password", err)
 			}
 
-			if errors.As(err, &configErr) && configErr == test.expected {
+			configErr, isMatched := errors.AsType[metrics.PushConfigError](err)
+			if isMatched && configErr == test.expected {
 				return
 			}
 
@@ -2841,11 +2897,136 @@ func TestPusherReceiverStatus(t *testing.T) {
 			pusher, err := metrics.NewPusher(tt.Context(), metrics.NewRegistry(), config)
 			assertErrorIs(tt, err, nil)
 
-			var statusErr metrics.PushStatusError
-
 			err = pusher.Push(tt.Context())
-			if errors.As(err, &statusErr) != test.isRejected || (err != nil) != test.isRejected {
+
+			_, hasStatusErr := errors.AsType[metrics.PushStatusError](err)
+
+			if hasStatusErr != test.isRejected || (err != nil) != test.isRejected {
 				tt.Fatalf("status %d: err = %v, want rejected = %v", test.status, err, test.isRejected)
+			}
+		})
+	}
+}
+
+func TestPusherRedirect(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		status         int
+		expectedErr    error
+		expectedMethod string
+	}{
+		{
+			name:           "moved_permanently_turns_put_into_get",
+			status:         http.StatusMovedPermanently,
+			expectedErr:    metrics.ErrPushRedirected,
+			expectedMethod: http.MethodGet,
+		},
+		{
+			name:           "found_turns_put_into_get",
+			status:         http.StatusFound,
+			expectedErr:    metrics.ErrPushRedirected,
+			expectedMethod: http.MethodGet,
+		},
+		{
+			name:           "permanent_redirect_keeps_put",
+			status:         http.StatusPermanentRedirect,
+			expectedErr:    nil,
+			expectedMethod: http.MethodPut,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			received := make(chan string, 1)
+
+			receiver := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				received <- req.Method
+			}))
+			defer receiver.Close()
+
+			proxy := httptest.NewServer(http.RedirectHandler(receiver.URL, test.status))
+			defer proxy.Close()
+
+			config := newTestPushConfig(&testGateway{})
+
+			config.URL = proxy.URL
+			config.Interval = 0
+			config.Client = nil
+
+			pusher, err := metrics.NewPusher(tt.Context(), metrics.NewRegistry(), config)
+			assertErrorIs(tt, err, nil)
+			assertErrorIs(tt, pusher.Push(tt.Context()), test.expectedErr)
+
+			method := <-received
+			if method != test.expectedMethod {
+				tt.Fatalf("receiver got %s, want %s", method, test.expectedMethod)
+			}
+		})
+	}
+}
+
+func TestPusherParallelShutdown(t *testing.T) {
+	t.Parallel()
+
+	const callerCount = 3
+
+	tests := []struct {
+		name          string
+		status        int
+		expectedErr   error
+		expectedCount int64
+	}{
+		{name: "success_is_pushed_once", status: http.StatusOK, expectedErr: nil, expectedCount: 1},
+		{
+			name:          "failure_is_seen_by_every_caller",
+			status:        http.StatusServiceUnavailable,
+			expectedErr:   metrics.ErrPushRequest,
+			expectedCount: callerCount,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			var requestCount atomic.Int64
+
+			server := httptest.NewServer(http.HandlerFunc(func(resp http.ResponseWriter, _ *http.Request) {
+				requestCount.Add(1)
+				time.Sleep(20 * time.Millisecond)
+				resp.WriteHeader(test.status)
+			}))
+			defer server.Close()
+
+			config := newTestPushConfig(&testGateway{})
+
+			config.URL = server.URL
+			config.Client = nil
+
+			pusher, err := metrics.NewPusher(tt.Context(), metrics.NewRegistry(), config)
+			assertErrorIs(tt, err, nil)
+
+			var wg sync.WaitGroup
+
+			for range callerCount {
+				wg.Go(func() {
+					shutdownErr := pusher.OnShutdown(tt.Context())
+					if errors.Is(shutdownErr, test.expectedErr) {
+						return
+					}
+
+					tt.Errorf("err = %v, want %v", shutdownErr, test.expectedErr)
+				})
+			}
+
+			wg.Wait()
+
+			if requestCount.Load() != test.expectedCount {
+				tt.Fatalf("requests = %d, want %d", requestCount.Load(), test.expectedCount)
 			}
 		})
 	}

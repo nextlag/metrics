@@ -2,7 +2,6 @@ package metrics
 
 import (
 	"errors"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -25,11 +24,15 @@ type metricFamily interface {
 	validateGrouping(grouping map[string]string) (err error)
 }
 
+type registeredFamily struct {
+	metricFamily
+	name string
+}
+
 type Registry struct {
 	mx             sync.Mutex
-	families       map[string]metricFamily
 	reserved       map[string]struct{}
-	sortedFamilies atomic.Pointer[[]metricFamily]
+	families       atomic.Pointer[[]registeredFamily]
 	lastExportSize atomic.Int64
 }
 
@@ -121,8 +124,7 @@ func (r *Registry) register(spec familySpec, family metricFamily) (err error) {
 		}
 	}
 
-	if r.families == nil {
-		r.families = make(map[string]metricFamily)
+	if r.reserved == nil {
 		r.reserved = make(map[string]struct{})
 	}
 
@@ -130,26 +132,29 @@ func (r *Registry) register(spec familySpec, family metricFamily) (err error) {
 		r.reserved[name] = struct{}{}
 	}
 
-	r.families[spec.name] = family
+	published := r.loadFamilies()
+	families := []registeredFamily{{metricFamily: family, name: spec.name}}
 
-	sorted := make([]metricFamily, 0, len(r.families))
+	if len(published) > 0 {
+		idx, _ := slices.BinarySearchFunc(published, spec.name, func(registered registeredFamily, name string) (order int) {
+			return strings.Compare(registered.name, name)
+		})
 
-	for _, name := range slices.Sorted(maps.Keys(r.families)) {
-		sorted = append(sorted, r.families[name])
+		families = slices.Concat(published[:idx], families, published[idx:])
 	}
 
-	r.sortedFamilies.Store(&sorted)
+	r.families.Store(&families)
 
 	return nil
 }
 
-func (r *Registry) snapshotFamilies() (families []metricFamily) {
-	ptr := r.sortedFamilies.Load()
-	if ptr == nil {
+func (r *Registry) loadFamilies() (families []registeredFamily) {
+	published := r.families.Load()
+	if published == nil {
 		return nil
 	}
 
-	return *ptr
+	return *published
 }
 
 func collectReservedNames(spec familySpec) (names []string) {

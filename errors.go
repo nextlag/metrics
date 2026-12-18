@@ -18,6 +18,7 @@ var (
 	ErrInvalidPushConfig = errors.New("invalid push config")
 	ErrPushLabelConflict = errors.New("metric label conflicts with push grouping")
 	ErrPushRequest       = errors.New("push request failed")
+	ErrPushRedirected    = errors.New("redirect changed the push request method")
 	ErrEmptyPushResponse = errors.New("empty push response")
 	ErrPushNotStopped    = errors.New("push loop did not stop in time")
 )

@@ -36,13 +36,14 @@ type PushConfig struct {
 }
 
 type Pusher struct {
-	registry     *Registry
-	config       PushConfig
-	grouping     map[string]string
-	groupURL     string
-	stop         context.CancelFunc
-	stopped      chan struct{}
-	shutdownOnce sync.Once
+	registry   *Registry
+	config     PushConfig
+	grouping   map[string]string
+	groupURL   string
+	stop       context.CancelFunc
+	stopped    chan struct{}
+	mx         sync.Mutex
+	isFinished bool
 }
 
 func NewPusher(ctx context.Context, reg *Registry, config PushConfig) (pusher *Pusher, err error) {
@@ -79,13 +80,13 @@ func NewPusher(ctx context.Context, reg *Registry, config PushConfig) (pusher *P
 		return pusher, nil
 	}
 
-	go pusher.run(pushCtx, stopCtx.Done())
+	go pusher.run(pushCtx, stopCtx)
 
 	return pusher, nil
 }
 
 func (p *Pusher) Push(ctx context.Context) (err error) {
-	families := p.registry.snapshotFamilies()
+	families := p.registry.loadFamilies()
 
 	for _, family := range families {
 		err = family.validateGrouping(p.grouping)
@@ -109,17 +110,25 @@ func (p *Pusher) OnShutdown(ctx context.Context) (err error) {
 		return err
 	}
 
-	p.shutdownOnce.Do(func() {
-		if p.config.IsGroupDeletedOnShutdown {
-			err = p.Delete(ctx)
+	p.mx.Lock()
+	defer p.mx.Unlock()
 
-			return
-		}
+	if p.isFinished {
+		return nil
+	}
 
-		err = p.Push(ctx)
-	})
+	err = p.finish(ctx)
+	p.isFinished = err == nil
 
 	return err
+}
+
+func (p *Pusher) finish(ctx context.Context) (err error) {
+	if p.config.IsGroupDeletedOnShutdown {
+		return p.Delete(ctx)
+	}
+
+	return p.Push(ctx)
 }
 
 func (p *Pusher) waitStopped(ctx context.Context) (err error) {
@@ -139,15 +148,15 @@ func (p *Pusher) waitStopped(ctx context.Context) (err error) {
 	}
 }
 
-func (p *Pusher) run(ctx context.Context, stopping <-chan struct{}) {
+func (p *Pusher) run(ctx, stopCtx context.Context) {
 	defer close(p.stopped)
 
 	ticker := time.NewTicker(p.config.Interval)
 	defer ticker.Stop()
 
-	for {
+	for stopCtx.Err() == nil {
 		select {
-		case <-stopping:
+		case <-stopCtx.Done():
 			return
 
 		case <-ticker.C:
@@ -180,6 +189,10 @@ func (p *Pusher) send(ctx context.Context, method string, body []byte) (err erro
 	}
 
 	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+
+	if resp.Request != nil && resp.Request.Method != method {
+		return errors.Join(ErrPushRequest, ErrPushRedirected)
+	}
 
 	reply, err := io.ReadAll(io.LimitReader(resp.Body, maxPushReplySize))
 	if err != nil {

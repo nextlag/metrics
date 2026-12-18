@@ -8,7 +8,7 @@
 go get github.com/nextlag/metrics
 ```
 
-Go 1.25+.
+Go 1.27.5+.
 
 ## Push
 
@@ -132,7 +132,7 @@ func run() (err error) {
 
 | Поле `PushConfig` | Что задаёт |
 |---|---|
-| `URL` | Адрес приёмника: `http://host:9091` для Pushgateway, `http://host:8428/api/v1/import/prometheus` для VictoriaMetrics. Логин и пароль можно указать в адресе: `http://user:password@host:9091` |
+| `URL` | Адрес приёмника: `http://host:9091` для Pushgateway, `http://host:8428/api/v1/import/prometheus` для VictoriaMetrics. Логин и пароль можно указать в адресе: `http://user:password@host:9091`. Указывайте конечный адрес: если сервер перенаправит запрос ответом `301`-`303`, `Push` вернёт `ErrPushRedirected` |
 | `Job` | Имя приложения, станет лейблом `job` |
 | `Grouping` | Остальные лейблы группы, кроме `job` и `le`. Если экземпляров несколько, нужен уникальный `instance`, иначе они затирают метрики друг друга |
 | `Interval` | Период отправки, первая будет через `Interval` после старта. `0` - только по вызову `Push` и при остановке |
@@ -141,7 +141,7 @@ func run() (err error) {
 | `ReportError` | Получает ошибки фоновой отправки. Обязателен, если `Interval` больше нуля. Вызывается из цикла отправки, поэтому не должен блокироваться |
 | `IsGroupDeletedOnShutdown` | При остановке удалить группу вместо последней отправки. Только для Pushgateway |
 
-**Остановка.** Отмена `ctx`, переданного в `NewPusher`, отправку не останавливает, это делает только `OnShutdown`. Без `graceful` вызывайте его сами. Вызов может занять до двух `Timeout`: сначала дожидается отправки, которая уже идёт, потом делает последнюю. У `graceful` по умолчанию 30 секунд на всех подписчиков, `Pusher` среди них последний. Если время вышло, последней отправки не будет. Ошибку `OnShutdown` возвращает, `graceful` передаёт её в `Wait`.
+**Остановка.** Отмена `ctx`, переданного в `NewPusher`, отправку не останавливает, это делает только `OnShutdown`. Без `graceful` вызывайте его сами. Вызов может занять до двух `Timeout`: сначала дожидается отправки, которая уже идёт, потом делает последнюю. У `graceful` по умолчанию 30 секунд на всех подписчиков, `Pusher` среди них последний. Если время вышло, последней отправки не будет. Ошибку `OnShutdown` возвращает, `graceful` передаёт её в `Wait`. После ошибки вызов можно повторить, после успеха повторный вызов ничего не отправляет.
 
 **Старые группы.** Pushgateway хранит группу, пока её не удалят, и отдаёт старые значения как свежие. Если `instance` каждый раз новый, включите `IsGroupDeletedOnShutdown` или вызывайте `Delete`. Значения, которые Prometheus не успел забрать до удаления, пропадут. В VictoriaMetrics групп нет: `Delete` там ничего не удаляет, серия просто перестаёт обновляться.
 
@@ -415,7 +415,7 @@ func (p *Pusher) Delete(ctx context.Context) error
 func (p *Pusher) OnShutdown(ctx context.Context) error
 ```
 
-Ошибки: `ErrInvalidName`, `ErrInvalidHelp`, `ErrInvalidLabel`, `ErrInvalidLabelValue`, `ErrDuplicateMetric`, `ErrInvalidBuckets`, `ErrLabelCount`, `ErrInvalidPushConfig`, `ErrPushLabelConflict`, `ErrPushRequest`, `ErrEmptyPushResponse`, `ErrPushNotStopped`. Подробности: `MetricError`, `PushConfigError`, `PushStatusError`.
+Ошибки: `ErrInvalidName`, `ErrInvalidHelp`, `ErrInvalidLabel`, `ErrInvalidLabelValue`, `ErrDuplicateMetric`, `ErrInvalidBuckets`, `ErrLabelCount`, `ErrInvalidPushConfig`, `ErrPushLabelConflict`, `ErrPushRequest`, `ErrPushRedirected`, `ErrEmptyPushResponse`, `ErrPushNotStopped`. Подробности: `MetricError`, `PushConfigError`, `PushStatusError`.
 
 ## Производительность
 
@@ -423,21 +423,21 @@ func (p *Pusher) OnShutdown(ctx context.Context) error
 goos: darwin
 goarch: amd64
 cpu: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
-BenchmarkCounterInc-12                          	189731904	         6.405 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCounterIncParallel-12                  	61118850	        21.22 ns/op	       0 B/op	       0 allocs/op
-BenchmarkGaugeSet-12                            	166388566	         7.117 ns/op	       0 B/op	       0 allocs/op
-BenchmarkGaugeAddParallel-12                    	10787881	       113.2 ns/op	       0 B/op	       0 allocs/op
-BenchmarkHistogramObserve-12                    	60604544	        20.07 ns/op	       0 B/op	       0 allocs/op
-BenchmarkHistogramObserveParallel-12            	10279383	       114.7 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCounterVecWithSingleLabel-12           	38890779	        26.55 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCounterVecWithMultiLabel-12            	27864816	        49.75 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCounterVecWithMultiLabelParallel-12    	36027918	        33.19 ns/op	       0 B/op	       0 allocs/op
-BenchmarkGaugeVecWith-12                        	39218266	        26.61 ns/op	       0 B/op	       0 allocs/op
-BenchmarkHistogramVecWith-12                    	23043735	        57.30 ns/op	       0 B/op	       0 allocs/op
-BenchmarkWritePrometheus-12                     	   94581	     11420 ns/op	    8904 B/op	      21 allocs/op
-BenchmarkCounterVecCreateSeries/100-12          	   38215	     31937 ns/op	   24531 B/op	     840 allocs/op
-BenchmarkCounterVecCreateSeries/1000-12         	    3300	    374109 ns/op	  242401 B/op	    9266 allocs/op
-BenchmarkCounterVecCreateSeries/10000-12        	     217	   5163470 ns/op	 2462238 B/op	   93790 allocs/op
+BenchmarkCounterInc-12                          	189136645	         6.352 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterIncParallel-12                  	65465104	        18.75 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeSet-12                            	187572555	         6.365 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeAddParallel-12                    	11599477	       102.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramObserve-12                    	75792002	        15.39 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramObserveParallel-12            	10192464	       114.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithSingleLabel-12           	38312134	        27.01 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithMultiLabel-12            	29354024	        40.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithMultiLabelParallel-12    	46895121	        25.69 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeVecWith-12                        	39248538	        27.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramVecWith-12                    	23047866	        51.19 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWritePrometheus-12                     	  113538	     10593 ns/op	    8680 B/op	      14 allocs/op
+BenchmarkCounterVecCreateSeries/100-12          	   39516	     30459 ns/op	   24235 B/op	     840 allocs/op
+BenchmarkCounterVecCreateSeries/1000-12         	    3717	    326642 ns/op	  242102 B/op	    9266 allocs/op
+BenchmarkCounterVecCreateSeries/10000-12        	     315	   3784622 ns/op	 2461682 B/op	   93789 allocs/op
 ```
 
 ```bash
