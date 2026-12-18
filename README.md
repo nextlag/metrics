@@ -1,6 +1,6 @@
 # metrics
 
-Go-библиотека метрик с экспортом в текстовом формате Prometheus.
+Метрики для Go-приложений: отправка в Pushgateway и совместимые приёмники, отдача по HTTP в текстовом формате Prometheus. Без внешних зависимостей.
 
 ## Установка
 
@@ -8,74 +8,373 @@ Go-библиотека метрик с экспортом в текстовом
 go get github.com/nextlag/metrics
 ```
 
-## Пример
+Go 1.25+.
+
+## Push
+
+Приложение само отправляет метрики раз в `Interval`. `Pusher` подходит как подписчик для [graceful](https://github.com/nextlag/graceful): при остановке он отправит последние значения. Регистрируйте его первым: подписчики останавливаются в обратном порядке, поэтому в последнюю отправку попадёт всё, что успели записать остальные.
+
+В примере `importFiles` - заглушка для полезной работы.
 
 ```go
 package main
 
 import (
+	"context"
+	"errors"
 	"log/slog"
-	"net/http"
+	"os"
+	"time"
+
+	"github.com/nextlag/graceful"
+	"github.com/nextlag/metrics"
+)
+
+const importPeriod = time.Minute
+
+type importer struct {
+	imports *metrics.Operation
+	stopped chan struct{}
+}
+
+func (i importer) run(ctx context.Context) {
+	defer close(i.stopped)
+
+	ticker := time.NewTicker(importPeriod)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case <-ticker.C:
+			err := i.importFiles(ctx)
+			if err != nil {
+				slog.ErrorContext(ctx, "import failed", slog.String("err", err.Error()))
+			}
+		}
+	}
+}
+
+func (i importer) importFiles(ctx context.Context) (err error) {
+	startTime := time.Now()
+
+	defer func() { i.imports.Record(startTime, err) }()
+
+	return ctx.Err()
+}
+
+func (i importer) OnShutdown(ctx context.Context) (err error) {
+	select {
+	case <-i.stopped:
+		return nil
+
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func main() {
+	err := run()
+	if err != nil {
+		slog.Error("app failed", slog.String("err", err.Error()))
+		os.Exit(1)
+	}
+}
+
+func run() (err error) {
+	hostName, err := os.Hostname()
+	if err != nil {
+		return err
+	}
+
+	reg := metrics.NewRegistry()
+
+	imports, err := reg.NewOperation("import", "File import", metrics.DefaultDurationBuckets())
+	if err != nil {
+		return err
+	}
+
+	shutdown, ctx := graceful.New(context.Background())
+
+	pusher, err := metrics.NewPusher(ctx, reg, metrics.PushConfig{
+		URL:      os.Getenv("METRICS_PUSH_URL"),
+		Job:      "importer",
+		Grouping: map[string]string{"instance": hostName},
+		Interval: 15 * time.Second,
+		Timeout:  5 * time.Second,
+		ReportError: func(ctx context.Context, err error) {
+			slog.ErrorContext(ctx, "push metrics failed", slog.String("err", err.Error()))
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	_, err = shutdown.Register(pusher)
+	if err != nil {
+		return errors.Join(err, shutdown.Wait())
+	}
+
+	worker := importer{imports: imports, stopped: make(chan struct{})}
+
+	_, err = shutdown.Register(worker)
+	if err != nil {
+		return errors.Join(err, shutdown.Wait())
+	}
+
+	go worker.run(ctx)
+
+	return shutdown.Wait()
+}
+```
+
+| Поле `PushConfig` | Что задаёт |
+|---|---|
+| `URL` | Адрес приёмника: `http://host:9091` для Pushgateway, `http://host:8428/api/v1/import/prometheus` для VictoriaMetrics. Логин и пароль можно указать в адресе: `http://user:password@host:9091` |
+| `Job` | Имя приложения, станет лейблом `job` |
+| `Grouping` | Остальные лейблы группы, кроме `job` и `le`. Если экземпляров несколько, нужен уникальный `instance`, иначе они затирают метрики друг друга |
+| `Interval` | Период отправки, первая будет через `Interval` после старта. `0` - только по вызову `Push` и при остановке |
+| `Timeout` | Предел одной отправки, обязателен |
+| `Client` | Свой `http.Client`, например с токеном или сертификатом. По умолчанию `http.DefaultClient` |
+| `ReportError` | Получает ошибки фоновой отправки. Обязателен, если `Interval` больше нуля. Вызывается из цикла отправки, поэтому не должен блокироваться |
+| `IsGroupDeletedOnShutdown` | При остановке удалить группу вместо последней отправки. Только для Pushgateway |
+
+**Остановка.** Отмена `ctx`, переданного в `NewPusher`, отправку не останавливает, это делает только `OnShutdown`. Без `graceful` вызывайте его сами. Вызов может занять до двух `Timeout`: сначала дожидается отправки, которая уже идёт, потом делает последнюю. У `graceful` по умолчанию 30 секунд на всех подписчиков, `Pusher` среди них последний. Если время вышло, последней отправки не будет. Ошибку `OnShutdown` возвращает, `graceful` передаёт её в `Wait`.
+
+**Старые группы.** Pushgateway хранит группу, пока её не удалят, и отдаёт старые значения как свежие. Если `instance` каждый раз новый, включите `IsGroupDeletedOnShutdown` или вызывайте `Delete`. Значения, которые Prometheus не успел забрать до удаления, пропадут. В VictoriaMetrics групп нет: `Delete` там ничего не удаляет, серия просто перестаёт обновляться.
+
+**Как читать в Prometheus.** Для Pushgateway нужен `honor_labels: true`, иначе `job` приложения превратится в `exported_job`:
+
+```yaml
+scrape_configs:
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+```
+
+Метрики `up` у такого приложения нет. Молчит ли оно, видно по времени последней отправки:
+
+```promql
+time() - push_time_seconds{job="importer"} > 60
+```
+
+## Разовая задача
+
+Фоновый цикл не нужен: `Interval` остаётся нулевым, `Push` вызывается в конце работы. `exportFiles` - заглушка для полезной работы.
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
 	"time"
 
 	"github.com/nextlag/metrics"
 )
 
 func main() {
+	err := run(context.Background())
+	if err != nil {
+		slog.Error("job failed", slog.String("err", err.Error()))
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) (err error) {
 	reg := metrics.NewRegistry()
 
-	requests, err := reg.NewCounterVec("http_requests_total", "Total HTTP requests", "method", "status")
+	exports, err := reg.NewOperation("export", "Nightly export", metrics.DefaultDurationBuckets())
 	if err != nil {
-		slog.Error("register counter failed", "err", err)
-
-		return
+		return err
 	}
 
-	inFlight, err := reg.NewGauge("http_in_flight", "Active HTTP requests")
+	pusher, err := metrics.NewPusher(ctx, reg, metrics.PushConfig{
+		URL:     os.Getenv("METRICS_PUSH_URL"),
+		Job:     "nightly_export",
+		Timeout: 5 * time.Second,
+	})
 	if err != nil {
-		slog.Error("register gauge failed", "err", err)
-
-		return
+		return err
 	}
 
-	duration, err := reg.NewHistogram("http_request_duration_seconds", "Request latency", metrics.DefaultDurationBuckets())
-	if err != nil {
-		slog.Error("register histogram failed", "err", err)
+	startTime := time.Now()
 
-		return
-	}
+	err = exportFiles(ctx)
+	exports.Record(startTime, err)
 
-	inFlight.Inc()
-	start := time.Now()
+	return errors.Join(err, pusher.Push(ctx))
+}
 
-	counter, err := requests.With("GET", "200")
-	if err == nil {
-		counter.Inc()
-	}
-
-	duration.Observe(time.Since(start).Seconds())
-	inFlight.Dec()
-
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", reg.Handler())
-
-	err = http.ListenAndServe(":9090", mux)
+func exportFiles(ctx context.Context) (err error) {
+	return ctx.Err()
 }
 ```
 
+Каждый запуск начинает с пустого реестра, поэтому в приёмнике лежит итог последнего запуска, а не сумма, и `rate` здесь не подходит. Упал ли последний запуск и давно ли он был:
+
+```promql
+export_duration_seconds_count{job="nightly_export", result="error"} > 0
+time() - push_time_seconds{job="nightly_export"} > 86400
+```
+
+## Pull
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/nextlag/graceful"
+	"github.com/nextlag/metrics"
+)
+
+var (
+	registry = metrics.NewRegistry()
+	startups = metrics.Must(registry.NewCounter("app_startups_total", "Application starts"))
+)
+
+type metricsServer struct {
+	*http.Server
+}
+
+func (s metricsServer) OnShutdown(ctx context.Context) (err error) {
+	return s.Shutdown(ctx)
+}
+
+func main() {
+	err := run()
+	if err != nil {
+		slog.Error("app failed", slog.String("err", err.Error()))
+		os.Exit(1)
+	}
+}
+
+func run() (err error) {
+	startups.Inc()
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", registry.HandlerWithErrors(func(ctx context.Context, err error) {
+		slog.WarnContext(ctx, "write metrics failed", slog.String("err", err.Error()))
+	}))
+
+	server := metricsServer{&http.Server{
+		Addr:              os.Getenv("METRICS_ADDR"),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}}
+
+	shutdown, _ := graceful.New(context.Background())
+
+	_, err = shutdown.Register(server)
+	if err != nil {
+		return errors.Join(err, shutdown.Wait())
+	}
+
+	serveErr := make(chan error, 1)
+
+	go func() {
+		defer close(serveErr)
+
+		listenErr := server.ListenAndServe()
+		if errors.Is(listenErr, http.ErrServerClosed) {
+			return
+		}
+
+		serveErr <- listenErr
+
+		shutdown.Shutdown()
+	}()
+
+	return errors.Join(shutdown.Wait(), <-serveErr)
+}
+```
+
+Обработчик отвечает на `GET` и `HEAD`, на остальные методы - `405`. Если ошибки записи ответа не нужны, вместо `HandlerWithErrors` подойдёт `Handler()`.
+
+`Must` превращает ошибку регистрации в панику. Он удобен для переменных уровня пакета.
+
+## Измерение операции
+
+`Operation` - одна гистограмма `<name>_duration_seconds` с лейблом `result` (`success` или `error`). Из неё считаются частота, доля ошибок и длительность.
+
+```go
+loads, err := reg.NewOperation("load", "Item load", metrics.DefaultDurationBuckets())
+if err != nil {
+	return err
+}
+
+store := &Store{loads: loads}
+```
+
+```go
+func (s *Store) Load(ctx context.Context, id string) (item Item, err error) {
+	startTime := time.Now()
+
+	defer func() { s.loads.Record(startTime, err) }()
+
+	return s.read(ctx, id)
+}
+```
+
+Результат `err` должен быть именованным, иначе `defer` его не увидит.
+
+```promql
+sum(rate(load_duration_seconds_count[5m]))
+sum(rate(load_duration_seconds_count{result="error"}[5m])) / sum(rate(load_duration_seconds_count[5m]))
+histogram_quantile(0.95, sum by (le) (rate(load_duration_seconds_bucket[5m])))
+```
+
+## Серии с лейблами
+
+```go
+files, err := reg.NewCounterVec("files_total", "Processed files", "file", "reason")
+if err != nil {
+	return err
+}
+
+series, err := files.With("a.csv", "ok")
+if err != nil {
+	return err
+}
+
+series.Inc()
+
+isDeleted, err := files.Delete("a.csv", "ok")
+deletedCount, err := files.DeleteByLabel("file", "a.csv")
+```
+
+- `With` создаёт серию при первом обращении. Вместе с ошибкой возвращается `nil`, поэтому ошибку нужно обработать: значение лейбла может прийти из запроса и оказаться не UTF-8.
+- Серия живёт, пока её не удалят. Значения, которых может быть сколько угодно (имя файла, идентификатор, адрес страницы), удаляйте через `Delete` или `DeleteByLabel`.
+- Указатель на удалённую серию продолжает работать, но в вывод не попадает. Следующий `With` создаст серию с нуля.
+
 ## Поведение
 
-- Реестр `Registry` создаётся через `NewRegistry()` или используется как нулевое значение (`var reg metrics.Registry`), без глобального синглтона и фоновых горутин.
-- Имена метрик проверяются по правилу `[a-zA-Z_:][a-zA-Z0-9_:]*`, имена лейблов - по `[a-zA-Z_][a-zA-Z0-9_]*` без префикса `__` и дублей (для `HistogramVec` также запрещено имя `le`). Проверяются коллизии с производными именами гистограмм (`_bucket`, `_sum`, `_count`).
-- Бакеты гистограммы должны быть непустыми, конечными и строго возрастающими; слайс копируется при регистрации. `DefaultDurationBuckets()` возвращает свежую копию. `Observe(math.NaN())` игнорируется.
-- Векторы (`CounterVec`, `GaugeVec`, `HistogramVec`) кешируют серии с lock-free чтением (`atomic.Pointer`) и стековым `uvarint`-ключом (`0 allocs/op` при попадании в кеш). Пустые векторы без серий при экспорте пропускаются.
-- `WritePrometheus` буферизует вывод и сортирует семейства и серии детерминированно; ошибки записи возвращаются напрямую.
-- `Handler()` отдаёт `Content-Type: text/plain; version=0.0.4; charset=utf-8` на `GET`/`HEAD` и `405 Method Not Allowed` на остальные методы.
+- `Registry` создаётся через `NewRegistry()` или как нулевое значение. Глобального состояния нет. Фоновая горутина есть только у `Pusher` с ненулевым `Interval`.
+- Имена метрик: `[a-zA-Z_:][a-zA-Z0-9_:]*`. Имена лейблов: `[a-zA-Z_][a-zA-Z0-9_]*` без префикса `__` и повторов, у гистограмм ещё и без `le`. Занятые гистограммой имена `_bucket`, `_sum`, `_count` повторно не регистрируются.
+- Ошибки регистрации и `With` содержат `MetricError` с именем метрики и лейбла. Причина проверяется через `errors.Is`.
+- Бакеты гистограммы непустые, конечные, строго возрастают. `Observe` пропускает `NaN` и бесконечности: одно такое значение навсегда испортило бы `_sum`.
+- `_count` гистограммы всегда равен сумме бакетов. `_sum` может расходиться с ним в обе стороны на наблюдения, которые записываются в этот момент.
+- Поиск существующей серии не берёт блокировок. Память не выделяется, если ключ из значений лейблов укладывается в 256 байт, а с одним лейблом - при любой длине.
+- Семейства и серии выводятся в постоянном порядке. Векторы без серий пропускаются.
+- `Push` отправляет `PUT`: в Pushgateway группа заменяется целиком, поэтому удалённые серии исчезают и там. Лейблы `job` и лейблы из `Grouping` нельзя использовать в самих метриках, иначе `Push` вернёт `ErrPushLabelConflict`.
 
 ## API
 
 ```go
 func NewRegistry() *Registry
+func Must[T any](metric T, err error) T
 
 func (r *Registry) NewCounter(name, help string) (*Counter, error)
 func (r *Registry) NewCounterVec(name, help string, labelNames ...string) (*CounterVec, error)
@@ -83,53 +382,64 @@ func (r *Registry) NewGauge(name, help string) (*Gauge, error)
 func (r *Registry) NewGaugeVec(name, help string, labelNames ...string) (*GaugeVec, error)
 func (r *Registry) NewHistogram(name, help string, buckets []float64) (*Histogram, error)
 func (r *Registry) NewHistogramVec(name, help string, buckets []float64, labelNames ...string) (*HistogramVec, error)
+func (r *Registry) NewOperation(name, help string, buckets []float64) (*Operation, error)
 
 func (r *Registry) WritePrometheus(dst io.Writer) error
 func (r *Registry) Handler() http.Handler
+func (r *Registry) HandlerWithErrors(report func(ctx context.Context, err error)) http.Handler
 
 func (c *Counter) Inc()
 func (c *Counter) Add(delta uint64)
-func (v *CounterVec) With(values ...string) (*Counter, error)
 
 func (g *Gauge) Set(value float64)
 func (g *Gauge) Inc()
 func (g *Gauge) Dec()
 func (g *Gauge) Add(delta float64)
-func (v *GaugeVec) With(values ...string) (*Gauge, error)
 
 func DefaultDurationBuckets() []float64
-
 func (h *Histogram) Observe(value float64)
-func (v *HistogramVec) With(values ...string) (*Histogram, error)
 
-var (
-	ErrInvalidName     = errors.New("invalid metric name")
-	ErrInvalidLabel    = errors.New("invalid label name")
-	ErrDuplicateMetric = errors.New("duplicate metric name")
-	ErrInvalidBuckets  = errors.New("invalid histogram buckets")
-	ErrLabelCount      = errors.New("label value count mismatch")
-)
+func (o *Operation) Record(startTime time.Time, err error)
+
+type CounterVec = Vec[*Counter]
+type GaugeVec = Vec[*Gauge]
+type HistogramVec = Vec[*Histogram]
+
+func (v *Vec[T]) With(values ...string) (T, error)
+func (v *Vec[T]) Delete(values ...string) (isDeleted bool, err error)
+func (v *Vec[T]) DeleteByLabel(labelName, value string) (deletedCount int, err error)
+
+func NewPusher(ctx context.Context, reg *Registry, config PushConfig) (*Pusher, error)
+func (p *Pusher) Push(ctx context.Context) error
+func (p *Pusher) Delete(ctx context.Context) error
+func (p *Pusher) OnShutdown(ctx context.Context) error
 ```
+
+Ошибки: `ErrInvalidName`, `ErrInvalidHelp`, `ErrInvalidLabel`, `ErrInvalidLabelValue`, `ErrDuplicateMetric`, `ErrInvalidBuckets`, `ErrLabelCount`, `ErrInvalidPushConfig`, `ErrPushLabelConflict`, `ErrPushRequest`, `ErrEmptyPushResponse`, `ErrPushNotStopped`. Подробности: `MetricError`, `PushConfigError`, `PushStatusError`.
 
 ## Производительность
 
 ```text
-goos: darwin, goarch: amd64, cpu: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
-
-BenchmarkCounterInc-12                          189016183     6.325 ns/op    0 B/op   0 allocs/op
-BenchmarkCounterIncParallel-12                   70228142    17.06 ns/op     0 B/op   0 allocs/op
-BenchmarkGaugeSet-12                            189102464     6.314 ns/op    0 B/op   0 allocs/op
-BenchmarkGaugeAddParallel-12                      9073563   132.7 ns/op      0 B/op   0 allocs/op
-BenchmarkHistogramObserve-12                     61958613    19.37 ns/op     0 B/op   0 allocs/op
-BenchmarkHistogramObserveParallel-12              9657549   124.6 ns/op      0 B/op   0 allocs/op
-BenchmarkCounterVecWithSingleLabel-12            64975498    17.47 ns/op     0 B/op   0 allocs/op
-BenchmarkCounterVecWithMultiLabel-12             35622404    39.89 ns/op     0 B/op   0 allocs/op
-BenchmarkCounterVecWithMultiLabelParallel-12     40580970    34.86 ns/op     0 B/op   0 allocs/op
-BenchmarkGaugeVecWith-12                         43361244    26.13 ns/op     0 B/op   0 allocs/op
-BenchmarkHistogramVecWith-12                     25223413    48.61 ns/op     0 B/op   0 allocs/op
-BenchmarkWritePrometheus-12                        131170  9075 ns/op      688 B/op   4 allocs/op
+goos: darwin
+goarch: amd64
+cpu: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+BenchmarkCounterInc-12                          	189731904	         6.405 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterIncParallel-12                  	61118850	        21.22 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeSet-12                            	166388566	         7.117 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeAddParallel-12                    	10787881	       113.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramObserve-12                    	60604544	        20.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramObserveParallel-12            	10279383	       114.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithSingleLabel-12           	38890779	        26.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithMultiLabel-12            	27864816	        49.75 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCounterVecWithMultiLabelParallel-12    	36027918	        33.19 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGaugeVecWith-12                        	39218266	        26.61 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHistogramVecWith-12                    	23043735	        57.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWritePrometheus-12                     	   94581	     11420 ns/op	    8904 B/op	      21 allocs/op
+BenchmarkCounterVecCreateSeries/100-12          	   38215	     31937 ns/op	   24531 B/op	     840 allocs/op
+BenchmarkCounterVecCreateSeries/1000-12         	    3300	    374109 ns/op	  242401 B/op	    9266 allocs/op
+BenchmarkCounterVecCreateSeries/10000-12        	     217	   5163470 ns/op	 2462238 B/op	   93790 allocs/op
 ```
 
 ```bash
-go test -bench=. -benchmem ./...
+go test -run '^$' -bench . -benchmem ./...
 ```

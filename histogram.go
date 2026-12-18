@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"sync/atomic"
 )
@@ -12,32 +13,40 @@ func DefaultDurationBuckets() (buckets []float64) {
 	}
 }
 
+type HistogramVec = Vec[*Histogram]
+
 type Histogram struct {
 	bounds  []float64
 	buckets []atomic.Uint64
-	count   atomic.Uint64
-	sumBits atomic.Uint64
+	sum     atomicFloat
 }
 
-func newHistogram(bounds []float64) (hist *Histogram) {
+func newHistogram(bounds []float64) (histogram *Histogram) {
 	return &Histogram{
 		bounds:  bounds,
-		buckets: make([]atomic.Uint64, len(bounds)),
+		buckets: make([]atomic.Uint64, len(bounds)+1),
+	}
+}
+
+func newHistogramVec(name, help string, buckets []float64) (vec *HistogramVec) {
+	bounds := slices.Clone(buckets)
+
+	return &HistogramVec{
+		spec:      familySpec{name: name, help: help, metricType: metricTypeHistogram, bounds: bounds},
+		newSeries: func() (histogram *Histogram) { return newHistogram(bounds) },
 	}
 }
 
 func (h *Histogram) Observe(value float64) {
-	if math.IsNaN(value) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return
 	}
 
 	idx := findBucketIndex(h.bounds, value)
 	if idx < len(h.buckets) {
 		h.buckets[idx].Add(1)
+		h.sum.add(value)
 	}
-
-	h.count.Add(1)
-	h.addSum(value)
 }
 
 func findBucketIndex(bounds []float64, value float64) (idx int) {
@@ -58,108 +67,32 @@ func findBucketIndex(bounds []float64, value float64) (idx int) {
 	return low
 }
 
-func (h *Histogram) addSum(value float64) {
-	for {
-		oldBits := h.sumBits.Load()
-		newBits := math.Float64bits(math.Float64frombits(oldBits) + value)
+func (h *Histogram) appendSamples(dst []byte, name string, labelNames, labelValues []string) (buf []byte) {
+	buf = dst
 
-		if h.sumBits.CompareAndSwap(oldBits, newBits) {
-			return
+	var totalCount uint64
+
+	for idx := range h.buckets {
+		bound := math.Inf(1)
+
+		if idx < len(h.bounds) {
+			bound = h.bounds[idx]
 		}
-	}
-}
 
-func (h *Histogram) appendSeries(src []byte, name string, labelNames, labelValues []string) (buf []byte) {
-	buf = src
+		totalCount += h.buckets[idx].Load()
 
-	var cumulative uint64
-
-	for idx, bound := range h.bounds {
-		cumulative += h.buckets[idx].Load()
-
-		buf = append(buf, name...)
-		buf = append(buf, "_bucket"...)
-		buf = appendBucketLabels(buf, labelNames, labelValues, bound)
-		buf = append(buf, ' ')
-		buf = strconv.AppendUint(buf, cumulative, decimalBase)
+		buf = appendBucketName(buf, name, labelNames, labelValues, bound)
+		buf = strconv.AppendUint(buf, totalCount, decimalBase)
 		buf = append(buf, '\n')
 	}
 
-	totalCount := max(h.count.Load(), cumulative)
+	buf = appendSampleName(buf, name, sumSuffix, labelNames, labelValues)
+	buf = strconv.AppendFloat(buf, h.sum.load(), 'g', -1, floatBitSize)
+	buf = append(buf, '\n')
 
-	buf = append(buf, name...)
-	buf = append(buf, "_bucket"...)
-	buf = appendInfBucketLabels(buf, labelNames, labelValues)
-	buf = append(buf, ' ')
+	buf = appendSampleName(buf, name, countSuffix, labelNames, labelValues)
 	buf = strconv.AppendUint(buf, totalCount, decimalBase)
 	buf = append(buf, '\n')
-
-	buf = append(buf, name...)
-	buf = append(buf, "_sum"...)
-	buf = appendOptionalLabels(buf, labelNames, labelValues)
-	buf = append(buf, ' ')
-	buf = strconv.AppendFloat(buf, math.Float64frombits(h.sumBits.Load()), 'g', -1, floatBitSize)
-	buf = append(buf, '\n')
-
-	buf = append(buf, name...)
-	buf = append(buf, "_count"...)
-	buf = appendOptionalLabels(buf, labelNames, labelValues)
-	buf = append(buf, ' ')
-	buf = strconv.AppendUint(buf, totalCount, decimalBase)
-	buf = append(buf, '\n')
-
-	return buf
-}
-
-type histogramFamily struct {
-	name      string
-	help      string
-	histogram *Histogram
-}
-
-func (f *histogramFamily) metricName() (name string) {
-	return f.name
-}
-
-func (f *histogramFamily) appendPrometheus(src []byte) (buf []byte) {
-	buf = appendHeader(src, f.name, f.help, metricTypeHistogram)
-	buf = f.histogram.appendSeries(buf, f.name, nil, nil)
-
-	return buf
-}
-
-type HistogramVec struct {
-	name   string
-	help   string
-	bounds []float64
-	labels labelMap[*Histogram]
-}
-
-func (v *HistogramVec) With(values ...string) (histogram *Histogram, err error) {
-	histogram, err = v.labels.getOrCreate(values, v.newSeries)
-
-	return histogram, err
-}
-
-func (v *HistogramVec) newSeries() (hist *Histogram) {
-	return newHistogram(v.bounds)
-}
-
-func (v *HistogramVec) metricName() (name string) {
-	return v.name
-}
-
-func (v *HistogramVec) appendPrometheus(src []byte) (buf []byte) {
-	entries := v.labels.snapshot()
-	if len(entries) == 0 {
-		return src
-	}
-
-	buf = appendHeader(src, v.name, v.help, metricTypeHistogram)
-
-	for _, entry := range entries {
-		buf = entry.metric.appendSeries(buf, v.name, v.labels.labelNames, entry.values)
-	}
 
 	return buf
 }

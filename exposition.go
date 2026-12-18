@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
@@ -13,29 +14,19 @@ const (
 	metricTypeCounter   = "counter"
 	metricTypeGauge     = "gauge"
 	metricTypeHistogram = "histogram"
-	bucketLabelName     = "le"
 
-	floatBitSize         = 64
-	initialExpositionCap = 1 << 12
-	maxPooledBufCap      = 1 << 20
+	bucketLabelName = "le"
+	bucketSuffix    = "_bucket"
+	sumSuffix       = "_sum"
+	countSuffix     = "_count"
+
+	decimalBase         = 10
+	floatBitSize        = 64
+	exportReserveFactor = 8
 )
 
 func (r *Registry) WritePrometheus(dst io.Writer) (err error) {
-	families := r.snapshotFamilies()
-	if len(families) == 0 {
-		return nil
-	}
-
-	bufPtr := r.acquireBuffer()
-	defer r.releaseBuffer(bufPtr)
-
-	buf := (*bufPtr)[:0]
-	for _, family := range families {
-		buf = family.appendPrometheus(buf)
-	}
-
-	*bufPtr = buf
-
+	buf := r.exportFamilies(r.snapshotFamilies())
 	if len(buf) == 0 {
 		return nil
 	}
@@ -45,7 +36,25 @@ func (r *Registry) WritePrometheus(dst io.Writer) (err error) {
 	return err
 }
 
+func (r *Registry) exportFamilies(families []metricFamily) (buf []byte) {
+	lastSize := r.lastExportSize.Load()
+
+	buf = make([]byte, 0, lastSize+lastSize/exportReserveFactor)
+
+	for _, family := range families {
+		buf = family.appendFamily(buf)
+	}
+
+	r.lastExportSize.Store(int64(len(buf)))
+
+	return buf
+}
+
 func (r *Registry) Handler() (handler http.Handler) {
+	return r.HandlerWithErrors(func(context.Context, error) {})
+}
+
+func (r *Registry) HandlerWithErrors(report func(ctx context.Context, err error)) (handler http.Handler) {
 	return http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			resp.Header().Set("Allow", allowedMethodsHeader)
@@ -64,80 +73,52 @@ func (r *Registry) Handler() (handler http.Handler) {
 
 		err := r.WritePrometheus(resp)
 		if err != nil {
-			return
+			report(req.Context(), err)
 		}
 	})
 }
 
-func (r *Registry) acquireBuffer() (bufPtr *[]byte) {
-	pooled := r.bufPool.Get()
-	if pooled == nil {
-		buf := make([]byte, 0, initialExpositionCap)
+func appendHeader(dst []byte, spec familySpec) (buf []byte) {
+	buf = dst
 
-		return &buf
-	}
-
-	var ok bool
-
-	bufPtr, ok = pooled.(*[]byte)
-	if ok && bufPtr != nil {
-		return bufPtr
-	}
-
-	buf := make([]byte, 0, initialExpositionCap)
-
-	return &buf
-}
-
-func (r *Registry) releaseBuffer(bufPtr *[]byte) {
-	if cap(*bufPtr) > maxPooledBufCap {
-		return
-	}
-
-	*bufPtr = (*bufPtr)[:0]
-	r.bufPool.Put(bufPtr)
-}
-
-func appendHeader(src []byte, name, help, metricType string) (buf []byte) {
-	buf = src
-
-	if help != "" {
+	if spec.help != "" {
 		buf = append(buf, "# HELP "...)
-		buf = append(buf, name...)
+		buf = append(buf, spec.name...)
 		buf = append(buf, ' ')
-		buf = appendEscapedHelp(buf, help)
+		buf = appendEscaped(buf, spec.help, false)
 		buf = append(buf, '\n')
 	}
 
 	buf = append(buf, "# TYPE "...)
-	buf = append(buf, name...)
+	buf = append(buf, spec.name...)
 	buf = append(buf, ' ')
-	buf = append(buf, metricType...)
+	buf = append(buf, spec.metricType...)
 	buf = append(buf, '\n')
 
 	return buf
 }
 
-func appendOptionalLabels(src []byte, labelNames, labelValues []string) (buf []byte) {
-	if len(labelNames) == 0 || len(labelValues) == 0 {
-		return src
+func appendSampleName(dst []byte, name, suffix string, labelNames, labelValues []string) (buf []byte) {
+	buf = append(dst, name...)
+	buf = append(buf, suffix...)
+
+	if len(labelNames) > 0 {
+		buf = append(buf, '{')
+		buf = appendLabelPairs(buf, labelNames, labelValues)
+		buf = append(buf, '}')
 	}
 
-	return appendLabels(src, labelNames, labelValues)
-}
-
-func appendLabels(src []byte, labelNames, labelValues []string) (buf []byte) {
-	buf = append(src, '{')
-	buf = appendLabelPairs(buf, labelNames, labelValues)
-	buf = append(buf, '}')
+	buf = append(buf, ' ')
 
 	return buf
 }
 
-func appendBucketLabels(src []byte, labelNames, labelValues []string, bound float64) (buf []byte) {
-	buf = append(src, '{')
+func appendBucketName(dst []byte, name string, labelNames, labelValues []string, bound float64) (buf []byte) {
+	buf = append(dst, name...)
+	buf = append(buf, bucketSuffix...)
+	buf = append(buf, '{')
 
-	if len(labelNames) > 0 && len(labelValues) > 0 {
+	if len(labelNames) > 0 {
 		buf = appendLabelPairs(buf, labelNames, labelValues)
 		buf = append(buf, ',')
 	}
@@ -145,93 +126,53 @@ func appendBucketLabels(src []byte, labelNames, labelValues []string, bound floa
 	buf = append(buf, bucketLabelName...)
 	buf = append(buf, `="`...)
 	buf = strconv.AppendFloat(buf, bound, 'g', -1, floatBitSize)
-	buf = append(buf, `"}`...)
+	buf = append(buf, `"} `...)
 
 	return buf
 }
 
-func appendInfBucketLabels(src []byte, labelNames, labelValues []string) (buf []byte) {
-	buf = append(src, '{')
+func appendLabelPairs(dst []byte, labelNames, labelValues []string) (buf []byte) {
+	buf = dst
 
-	if len(labelNames) > 0 && len(labelValues) > 0 {
-		buf = appendLabelPairs(buf, labelNames, labelValues)
-		buf = append(buf, ',')
-	}
-
-	buf = append(buf, bucketLabelName...)
-	buf = append(buf, `="+Inf"}`...)
-
-	return buf
-}
-
-func appendLabelPairs(src []byte, labelNames, labelValues []string) (buf []byte) {
-	if len(labelNames) == 0 || len(labelValues) == 0 {
-		return src
-	}
-
-	buf = src
-
-	pairCount := min(len(labelNames), len(labelValues))
-
-	for idx := range pairCount {
+	for idx, name := range labelNames {
 		if idx > 0 {
 			buf = append(buf, ',')
 		}
 
-		buf = append(buf, labelNames[idx]...)
+		buf = append(buf, name...)
 		buf = append(buf, `="`...)
-		buf = appendEscapedLabelValue(buf, labelValues[idx])
+		buf = appendEscaped(buf, labelValues[idx], true)
 		buf = append(buf, '"')
 	}
 
 	return buf
 }
 
-func appendEscapedHelp(src []byte, text string) (buf []byte) {
-	buf = src
+func appendEscaped(dst []byte, text string, isQuoted bool) (buf []byte) {
+	buf = dst
 
 	start := 0
 
 	for idx := range len(text) {
-		switch text[idx] {
-		case '\\':
-			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', '\\')
-			start = idx + 1
+		ch := text[idx]
+		isSpecial := ch == '\\' || ch == '\n' || (ch == '"' && isQuoted)
 
-		case '\n':
+		if isSpecial {
 			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', 'n')
+			buf = append(buf, '\\', getEscapeCode(ch))
 			start = idx + 1
 		}
 	}
 
-	return append(buf, text[start:]...)
+	buf = append(buf, text[start:]...)
+
+	return buf
 }
 
-func appendEscapedLabelValue(src []byte, text string) (buf []byte) {
-	buf = src
-
-	start := 0
-
-	for idx := range len(text) {
-		switch text[idx] {
-		case '\\':
-			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', '\\')
-			start = idx + 1
-
-		case '"':
-			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', '"')
-			start = idx + 1
-
-		case '\n':
-			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', 'n')
-			start = idx + 1
-		}
+func getEscapeCode(ch byte) (code byte) {
+	if ch == '\n' {
+		return 'n'
 	}
 
-	return append(buf, text[start:]...)
+	return ch
 }

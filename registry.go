@@ -1,132 +1,67 @@
 package metrics
 
 import (
-	"cmp"
+	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 )
 
 const reservedLabelPrefix = "__"
 
+type familySpec struct {
+	name       string
+	help       string
+	metricType string
+	bounds     []float64
+}
+
 type metricFamily interface {
-	metricName() string
-	appendPrometheus(src []byte) (buf []byte)
+	appendFamily(dst []byte) (buf []byte)
+	validateGrouping(grouping map[string]string) (err error)
 }
 
 type Registry struct {
-	mx       sync.RWMutex
-	families map[string]metricFamily
-	reserved map[string]struct{}
-	bufPool  sync.Pool
+	mx             sync.RWMutex
+	families       map[string]metricFamily
+	reserved       map[string]struct{}
+	lastExportSize atomic.Int64
 }
 
 func NewRegistry() (reg *Registry) {
-	return &Registry{
-		families: make(map[string]metricFamily),
-		reserved: make(map[string]struct{}),
+	return new(Registry)
+}
+
+func Must[T any](metric T, err error) (registered T) {
+	if err != nil {
+		panic(err)
 	}
+
+	return metric
 }
 
 func (r *Registry) NewCounter(name, help string) (counter *Counter, err error) {
-	err = validateMetricName(name)
-	if err != nil {
-		return nil, err
-	}
-
-	counter = &Counter{}
-
-	err = r.register(name, &counterFamily{
-		name:    name,
-		help:    help,
-		counter: counter,
-	}, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return counter, nil
+	return registerSingle(r, newCounterVec(name, help))
 }
 
 func (r *Registry) NewCounterVec(name, help string, labelNames ...string) (vec *CounterVec, err error) {
-	err = validateVectorMetric(name, labelNames)
-	if err != nil {
-		return nil, err
-	}
-
-	vec = &CounterVec{
-		name:   name,
-		help:   help,
-		labels: newLabelMap[*Counter](labelNames),
-	}
-
-	err = r.register(name, vec, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return vec, nil
+	return registerVec(r, newCounterVec(name, help), labelNames)
 }
 
 func (r *Registry) NewGauge(name, help string) (gauge *Gauge, err error) {
-	err = validateMetricName(name)
-	if err != nil {
-		return nil, err
-	}
-
-	gauge = &Gauge{}
-
-	err = r.register(name, &gaugeFamily{
-		name:  name,
-		help:  help,
-		gauge: gauge,
-	}, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return gauge, nil
+	return registerSingle(r, newGaugeVec(name, help))
 }
 
 func (r *Registry) NewGaugeVec(name, help string, labelNames ...string) (vec *GaugeVec, err error) {
-	err = validateVectorMetric(name, labelNames)
-	if err != nil {
-		return nil, err
-	}
-
-	vec = &GaugeVec{
-		name:   name,
-		help:   help,
-		labels: newLabelMap[*Gauge](labelNames),
-	}
-
-	err = r.register(name, vec, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return vec, nil
+	return registerVec(r, newGaugeVec(name, help), labelNames)
 }
 
 func (r *Registry) NewHistogram(name, help string, buckets []float64) (histogram *Histogram, err error) {
-	err = validateHistogramMetric(name, buckets)
-	if err != nil {
-		return nil, err
-	}
-
-	histogram = newHistogram(slices.Clone(buckets))
-
-	err = r.register(name, &histogramFamily{
-		name:      name,
-		help:      help,
-		histogram: histogram,
-	}, histogramSeriesNames(name)...)
-	if err != nil {
-		return nil, err
-	}
-
-	return histogram, nil
+	return registerSingle(r, newHistogramVec(name, help, buckets))
 }
 
 func (r *Registry) NewHistogramVec(
@@ -134,19 +69,37 @@ func (r *Registry) NewHistogramVec(
 	buckets []float64,
 	labelNames ...string,
 ) (vec *HistogramVec, err error) {
-	err = validateHistogramVecMetric(name, buckets, labelNames)
+	return registerVec(r, newHistogramVec(name, help, buckets), labelNames)
+}
+
+func registerSingle[T sampler](reg *Registry, vec *Vec[T]) (metric T, err error) {
+	err = validateSpec(vec.spec)
+	if err != nil {
+		return metric, err
+	}
+
+	err = reg.register(vec.spec, vec)
+	if err != nil {
+		return metric, err
+	}
+
+	return vec.With()
+}
+
+func registerVec[T sampler](reg *Registry, vec *Vec[T], labelNames []string) (registered *Vec[T], err error) {
+	err = validateSpec(vec.spec)
 	if err != nil {
 		return nil, err
 	}
 
-	vec = &HistogramVec{
-		name:   name,
-		help:   help,
-		bounds: slices.Clone(buckets),
-		labels: newLabelMap[*Histogram](labelNames),
+	err = validateLabelNames(vec.spec, labelNames)
+	if err != nil {
+		return nil, err
 	}
 
-	err = r.register(name, vec, histogramSeriesNames(name)...)
+	vec.labelNames = slices.Clone(labelNames)
+
+	err = reg.register(vec.spec, vec)
 	if err != nil {
 		return nil, err
 	}
@@ -154,30 +107,29 @@ func (r *Registry) NewHistogramVec(
 	return vec, nil
 }
 
-func (r *Registry) register(name string, family metricFamily, seriesNames ...string) (err error) {
+func (r *Registry) register(spec familySpec, family metricFamily) (err error) {
+	names := collectReservedNames(spec)
+
 	r.mx.Lock()
 	defer r.mx.Unlock()
 
-	if r.families == nil {
-		r.families = make(map[string]metricFamily)
-	}
-
-	if r.reserved == nil {
-		r.reserved = make(map[string]struct{})
-	}
-
-	for _, seriesName := range seriesNames {
-		_, exists := r.reserved[seriesName]
+	for _, name := range names {
+		_, exists := r.reserved[name]
 		if exists {
-			return ErrDuplicateMetric
+			return errors.Join(MetricError{Metric: name}, ErrDuplicateMetric)
 		}
 	}
 
-	for _, seriesName := range seriesNames {
-		r.reserved[seriesName] = struct{}{}
+	if r.families == nil {
+		r.families = make(map[string]metricFamily)
+		r.reserved = make(map[string]struct{})
 	}
 
-	r.families[name] = family
+	for _, name := range names {
+		r.reserved[name] = struct{}{}
+	}
+
+	r.families[spec.name] = family
 
 	return nil
 }
@@ -186,172 +138,88 @@ func (r *Registry) snapshotFamilies() (families []metricFamily) {
 	r.mx.RLock()
 	defer r.mx.RUnlock()
 
-	if len(r.families) == 0 {
-		return nil
-	}
-
 	families = make([]metricFamily, 0, len(r.families))
-	for _, family := range r.families {
-		families = append(families, family)
-	}
 
-	slices.SortFunc(families, func(left, right metricFamily) int {
-		return cmp.Compare(left.metricName(), right.metricName())
-	})
+	for _, name := range slices.Sorted(maps.Keys(r.families)) {
+		families = append(families, r.families[name])
+	}
 
 	return families
 }
 
-func histogramSeriesNames(name string) (names []string) {
-	return []string{
-		name,
-		name + "_bucket",
-		name + "_sum",
-		name + "_count",
+func collectReservedNames(spec familySpec) (names []string) {
+	names = []string{spec.name}
+
+	if spec.metricType == metricTypeHistogram {
+		names = append(names, spec.name+bucketSuffix, spec.name+sumSuffix, spec.name+countSuffix)
 	}
+
+	return names
 }
 
-func validateVectorMetric(name string, labelNames []string) (err error) {
-	err = validateMetricName(name)
-	if err != nil {
-		return err
+func validateSpec(spec familySpec) (err error) {
+	if isInvalidName(spec.name, true) {
+		return errors.Join(MetricError{Metric: spec.name}, ErrInvalidName)
 	}
 
-	return validateLabelNames(labelNames)
-}
-
-func validateHistogramMetric(name string, buckets []float64) (err error) {
-	err = validateMetricName(name)
-	if err != nil {
-		return err
+	if hasInvalidUTF8(spec.help) {
+		return errors.Join(MetricError{Metric: spec.name}, ErrInvalidHelp)
 	}
 
-	return validateBuckets(buckets)
-}
-
-func validateHistogramVecMetric(name string, buckets []float64, labelNames []string) (err error) {
-	err = validateHistogramMetric(name, buckets)
-	if err != nil {
-		return err
-	}
-
-	err = validateLabelNames(labelNames)
-	if err != nil {
-		return err
-	}
-
-	if slices.Contains(labelNames, bucketLabelName) {
-		return ErrInvalidLabel
+	if spec.metricType == metricTypeHistogram && hasInvalidBounds(spec.bounds) {
+		return errors.Join(MetricError{Metric: spec.name}, ErrInvalidBuckets)
 	}
 
 	return nil
 }
 
-func validateMetricName(name string) (err error) {
-	if len(name) == 0 {
-		return ErrInvalidName
-	}
-
-	if isInvalidMetricFirstByte(name[0]) {
-		return ErrInvalidName
-	}
-
-	for idx := 1; idx < len(name); idx++ {
-		if isInvalidMetricByte(name[idx]) {
-			return ErrInvalidName
-		}
-	}
-
-	return nil
-}
-
-func validateLabelNames(labelNames []string) (err error) {
+func validateLabelNames(spec familySpec, labelNames []string) (err error) {
 	if len(labelNames) == 0 {
-		return ErrInvalidLabel
+		return errors.Join(MetricError{Metric: spec.name}, ErrInvalidLabel)
 	}
 
 	for idx, label := range labelNames {
-		err = validateLabelName(label)
-		if err != nil {
-			return err
-		}
+		isBucketLabel := label == bucketLabelName && spec.metricType == metricTypeHistogram
+		isReserved := isBucketLabel || strings.HasPrefix(label, reservedLabelPrefix)
+		isRepeated := slices.Contains(labelNames[:idx], label)
 
-		if slices.Contains(labelNames[:idx], label) {
-			return ErrInvalidLabel
-		}
-	}
-
-	return nil
-}
-
-func validateLabelName(label string) (err error) {
-	if len(label) == 0 {
-		return ErrInvalidLabel
-	}
-
-	if strings.HasPrefix(label, reservedLabelPrefix) {
-		return ErrInvalidLabel
-	}
-
-	if isInvalidLabelFirstByte(label[0]) {
-		return ErrInvalidLabel
-	}
-
-	for idx := 1; idx < len(label); idx++ {
-		if isInvalidLabelByte(label[idx]) {
-			return ErrInvalidLabel
+		if isReserved || isRepeated || isInvalidName(label, false) {
+			return errors.Join(MetricError{Metric: spec.name, Label: label}, ErrInvalidLabel)
 		}
 	}
 
 	return nil
 }
 
-func validateBuckets(buckets []float64) (err error) {
-	if len(buckets) == 0 {
-		return ErrInvalidBuckets
-	}
+func hasInvalidBounds(bounds []float64) (isInvalid bool) {
+	for idx, bound := range bounds {
+		isUnordered := idx > 0 && bound <= bounds[idx-1]
 
-	for idx, bound := range buckets {
-		if math.IsNaN(bound) || math.IsInf(bound, 0) {
-			return ErrInvalidBuckets
-		}
-
-		if idx > 0 && bound <= buckets[idx-1] {
-			return ErrInvalidBuckets
+		if isUnordered || math.IsNaN(bound) || math.IsInf(bound, 0) {
+			return true
 		}
 	}
 
-	return nil
+	return len(bounds) == 0
 }
 
-func isASCIIAlpha(ch byte) (ok bool) {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+func isInvalidName(name string, isColonAllowed bool) (isInvalid bool) {
+	for idx := range len(name) {
+		ch := name[idx]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isColon := ch == ':' && isColonAllowed
+		isInnerDigit := idx > 0 && ch >= '0' && ch <= '9'
+
+		if isLetter || isColon || isInnerDigit {
+			continue
+		}
+
+		return true
+	}
+
+	return name == ""
 }
 
-func isASCIIDigit(ch byte) (ok bool) {
-	return ch >= '0' && ch <= '9'
-}
-
-func isInvalidMetricFirstByte(ch byte) (isInvalid bool) {
-	isValid := isASCIIAlpha(ch) || ch == '_' || ch == ':'
-
-	return !isValid
-}
-
-func isInvalidMetricByte(ch byte) (isInvalid bool) {
-	isValid := isASCIIAlpha(ch) || isASCIIDigit(ch) || ch == '_' || ch == ':'
-
-	return !isValid
-}
-
-func isInvalidLabelFirstByte(ch byte) (isInvalid bool) {
-	isValid := isASCIIAlpha(ch) || ch == '_'
-
-	return !isValid
-}
-
-func isInvalidLabelByte(ch byte) (isInvalid bool) {
-	isValid := isASCIIAlpha(ch) || isASCIIDigit(ch) || ch == '_'
-
-	return !isValid
+func hasInvalidUTF8(text string) (isInvalid bool) {
+	return !utf8.ValidString(text)
 }
