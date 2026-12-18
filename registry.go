@@ -26,9 +26,10 @@ type metricFamily interface {
 }
 
 type Registry struct {
-	mx             sync.RWMutex
+	mx             sync.Mutex
 	families       map[string]metricFamily
 	reserved       map[string]struct{}
+	sortedFamilies atomic.Pointer[[]metricFamily]
 	lastExportSize atomic.Int64
 }
 
@@ -131,20 +132,24 @@ func (r *Registry) register(spec familySpec, family metricFamily) (err error) {
 
 	r.families[spec.name] = family
 
+	sorted := make([]metricFamily, 0, len(r.families))
+
+	for _, name := range slices.Sorted(maps.Keys(r.families)) {
+		sorted = append(sorted, r.families[name])
+	}
+
+	r.sortedFamilies.Store(&sorted)
+
 	return nil
 }
 
 func (r *Registry) snapshotFamilies() (families []metricFamily) {
-	r.mx.RLock()
-	defer r.mx.RUnlock()
-
-	families = make([]metricFamily, 0, len(r.families))
-
-	for _, name := range slices.Sorted(maps.Keys(r.families)) {
-		families = append(families, r.families[name])
+	ptr := r.sortedFamilies.Load()
+	if ptr == nil {
+		return nil
 	}
 
-	return families
+	return *ptr
 }
 
 func collectReservedNames(spec familySpec) (names []string) {

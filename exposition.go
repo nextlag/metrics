@@ -159,7 +159,7 @@ func appendEscaped(dst []byte, text string, isQuoted bool) (buf []byte) {
 
 		if isSpecial {
 			buf = append(buf, text[start:idx]...)
-			buf = append(buf, '\\', getEscapeCode(ch))
+			buf = append(buf, '\\', resolveEscapeCode(ch))
 			start = idx + 1
 		}
 	}
@@ -169,7 +169,7 @@ func appendEscaped(dst []byte, text string, isQuoted bool) (buf []byte) {
 	return buf
 }
 
-func getEscapeCode(ch byte) (code byte) {
+func resolveEscapeCode(ch byte) (code byte) {
 	if ch == '\n' {
 		return 'n'
 	}

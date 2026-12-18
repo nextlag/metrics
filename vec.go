@@ -49,7 +49,9 @@ func (v *Vec[T]) Delete(values ...string) (isDeleted bool, err error) {
 		return false, errors.Join(MetricError{Metric: v.spec.name}, ErrLabelCount)
 	}
 
-	_, isDeleted = v.entries.LoadAndDelete(encodeLabelKey(nil, values))
+	var stackBuf [labelKeyStackSize]byte
+
+	_, isDeleted = v.entries.LoadAndDelete(encodeLabelKey(stackBuf[:0], values))
 
 	return isDeleted, nil
 }
@@ -62,9 +64,10 @@ func (v *Vec[T]) DeleteByLabel(labelName, value string) (deletedCount int, err e
 
 	v.entries.Range(func(key, entry any) (isContinued bool) {
 		if entry.(*labeledSeries[T]).values[idx] == value {
-			v.entries.Delete(key)
-
-			deletedCount++
+			_, isDeleted := v.entries.LoadAndDelete(key)
+			if isDeleted {
+				deletedCount++
+			}
 		}
 
 		return true

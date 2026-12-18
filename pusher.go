@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,12 +36,13 @@ type PushConfig struct {
 }
 
 type Pusher struct {
-	registry *Registry
-	config   PushConfig
-	grouping map[string]string
-	groupURL string
-	stop     context.CancelFunc
-	stopped  chan struct{}
+	registry     *Registry
+	config       PushConfig
+	grouping     map[string]string
+	groupURL     string
+	stop         context.CancelFunc
+	stopped      chan struct{}
+	shutdownOnce sync.Once
 }
 
 func NewPusher(ctx context.Context, reg *Registry, config PushConfig) (pusher *Pusher, err error) {
@@ -102,17 +104,39 @@ func (p *Pusher) Delete(ctx context.Context) (err error) {
 func (p *Pusher) OnShutdown(ctx context.Context) (err error) {
 	p.stop()
 
+	err = p.waitStopped(ctx)
+	if err != nil {
+		return err
+	}
+
+	p.shutdownOnce.Do(func() {
+		if p.config.IsGroupDeletedOnShutdown {
+			err = p.Delete(ctx)
+
+			return
+		}
+
+		err = p.Push(ctx)
+	})
+
+	return err
+}
+
+func (p *Pusher) waitStopped(ctx context.Context) (err error) {
 	select {
 	case <-p.stopped:
+		return nil
+
+	default:
+	}
+
+	select {
+	case <-p.stopped:
+		return nil
+
 	case <-ctx.Done():
 		return errors.Join(ErrPushNotStopped, context.Cause(ctx))
 	}
-
-	if p.config.IsGroupDeletedOnShutdown {
-		return p.Delete(ctx)
-	}
-
-	return p.Push(ctx)
 }
 
 func (p *Pusher) run(ctx context.Context, stopping <-chan struct{}) {

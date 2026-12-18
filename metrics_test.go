@@ -116,6 +116,11 @@ func TestRegistryNameValidation(t *testing.T) {
 			expectedErr: metrics.ErrInvalidName,
 		},
 		{
+			name:        "empty_operation_name",
+			register:    registerOperationErr("", "help", []float64{0.1}),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
 			name:        "invalid_utf8_help",
 			register:    registerCounterErr("requests_total", "help \xff"),
 			expectedErr: metrics.ErrInvalidHelp,
@@ -869,6 +874,12 @@ func TestConcurrentUpdatesAndExport(t *testing.T) {
 			workerCount:    4,
 			iterationCount: 500,
 			checkFunc:      runConcurrentPhantomCheck,
+		},
+		{
+			name:           "concurrent_delete_by_label_counts_each_series_once",
+			workerCount:    4,
+			iterationCount: 100,
+			checkFunc:      runConcurrentDeleteByLabel,
 		},
 	}
 
@@ -1904,16 +1915,19 @@ func TestDeletedSeriesRestartsFromZero(t *testing.T) {
 			isDeleted, err := vec.Delete(test.values...)
 			assertErrorIs(tt, err, nil)
 
-			if !isDeleted {
-				tt.Fatal("existing series was not deleted")
+			if isDeleted {
+				stale.Inc()
+				mustCounterSeries(tt, vec, test.values...).Inc()
+
+				output := scrapePrometheus(tt, reg)
+				if strings.HasSuffix(output, "} 1\n") {
+					return
+				}
+
+				tt.Fatalf("recreated series must start from zero:\n%s", output)
 			}
 
-			stale.Inc()
-			mustCounterSeries(tt, vec, test.values...).Inc()
-
-			if !strings.HasSuffix(scrapePrometheus(tt, reg), "} 1\n") {
-				tt.Fatalf("recreated series must start from zero:\n%s", scrapePrometheus(tt, reg))
-			}
+			tt.Fatal("existing series was not deleted")
 		})
 	}
 }
@@ -2041,13 +2055,15 @@ func TestErrorsNameMetricAndLabel(t *testing.T) {
 			var metricErr metrics.MetricError
 
 			err := test.run()
-			if !errors.As(err, &metricErr) || metricErr != test.expected {
-				tt.Fatalf("err = %v, want context %+v", err, test.expected)
-			}
+			if errors.As(err, &metricErr) && metricErr == test.expected {
+				if err.Error() == test.text {
+					return
+				}
 
-			if err.Error() != test.text {
 				tt.Fatalf("text = %q, want %q", err.Error(), test.text)
 			}
+
+			tt.Fatalf("err = %v, want context %+v", err, test.expected)
 		})
 	}
 }
@@ -2166,10 +2182,14 @@ func runConcurrentHistogramSum(tt *testing.T, workerCount, iterationCount int) {
 
 	wg.Wait()
 
+	output := scrapePrometheus(tt, reg)
 	expectedSum := "sum_seconds_sum " + strconv.Itoa(workerCount*iterationCount/2) + "\n"
-	if !strings.Contains(scrapePrometheus(tt, reg), expectedSum) {
-		tt.Fatalf("missing %q in:\n%s", expectedSum, scrapePrometheus(tt, reg))
+
+	if strings.Contains(output, expectedSum) {
+		return
 	}
+
+	tt.Fatalf("missing %q in:\n%s", expectedSum, output)
 }
 
 func runConcurrentPhantomCheck(tt *testing.T, workerCount, iterationCount int) {
@@ -2201,6 +2221,61 @@ func runConcurrentPhantomCheck(tt *testing.T, workerCount, iterationCount int) {
 	if phantomCount > 0 {
 		tt.Fatalf("%d of %d scrapes report values above 10, observed only 0.001", phantomCount, iterationCount)
 	}
+}
+
+func runConcurrentDeleteByLabel(tt *testing.T, workerCount, iterationCount int) {
+	tt.Helper()
+
+	const roundCount = 10
+
+	for range roundCount {
+		runConcurrentDeleteByLabelRound(tt, workerCount, iterationCount)
+	}
+}
+
+func runConcurrentDeleteByLabelRound(tt *testing.T, workerCount, seriesCount int) {
+	tt.Helper()
+
+	reg := metrics.NewRegistry()
+	vec := mustCounterVec(tt, reg, "delete_race_total", "", "group", "id")
+
+	mustCounterSeries(tt, vec, "keep", "0").Inc()
+
+	for step := range seriesCount {
+		mustCounterSeries(tt, vec, "target", strconv.Itoa(step)).Inc()
+	}
+
+	var (
+		wg           sync.WaitGroup
+		deletedTotal atomic.Int64
+	)
+
+	start := make(chan struct{})
+
+	for range workerCount {
+		wg.Go(func() {
+			<-start
+
+			deletedCount, err := vec.DeleteByLabel("group", "target")
+			if err != nil {
+				tt.Errorf("unexpected DeleteByLabel error: %v", err)
+
+				return
+			}
+
+			deletedTotal.Add(int64(deletedCount))
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	if deletedTotal.Load() != int64(seriesCount) {
+		tt.Fatalf("deleted total = %d, want %d", deletedTotal.Load(), seriesCount)
+	}
+
+	expected := "# TYPE delete_race_total counter\ndelete_race_total{group=\"keep\",id=\"0\"} 1\n"
+	assertPrometheusOutput(tt, reg, expected)
 }
 
 func observeUntilStopped(hist *metrics.Histogram, stop <-chan struct{}) {
@@ -2308,13 +2383,15 @@ func (g *testGateway) assertRequests(tt *testing.T, expected ...testGatewayReque
 	g.mx.Lock()
 	defer g.mx.Unlock()
 
-	if !slices.Equal(g.requests, expected) {
-		tt.Fatalf("requests:\ngot  %q\nwant %q", g.requests, expected)
-	}
-
 	if g.closedCount != len(g.requests) {
 		tt.Fatalf("closed replies = %d, want %d", g.closedCount, len(g.requests))
 	}
+
+	if slices.Equal(g.requests, expected) {
+		return
+	}
+
+	tt.Fatalf("requests:\ngot  %q\nwant %q", g.requests, expected)
 }
 
 func newTestPushConfig(gateway *testGateway) (config metrics.PushConfig) {
@@ -2379,6 +2456,19 @@ func TestPusherLifecycle(t *testing.T) {
 				config.ReportError = nil
 			},
 			run: runPushOnDemand,
+		},
+		{
+			name: "repeated_shutdown_pushes_once",
+			run:  runRepeatedShutdown,
+		},
+		{
+			name: "shutdown_after_stop_with_canceled_context_reports_request_error",
+			adjust: func(gateway *testGateway, config *metrics.PushConfig) {
+				gateway.delay = time.Second
+				config.Interval = 0
+				config.ReportError = nil
+			},
+			run: runShutdownCanceledAfterStop,
 		},
 	}
 
@@ -2475,16 +2565,24 @@ func runBackgroundErrors(st *testing.T, gateway *testGateway, pusher *metrics.Pu
 	}
 
 	for _, reported := range append(gateway.reported, err) {
-		var statusErr metrics.PushStatusError
-
-		if !errors.As(reported, &statusErr) || statusErr != expected {
-			st.Fatalf("reported = %v, want %v", reported, expected)
-		}
-
-		if reported.Error() != "push request failed\nstatus 400: \"reply\"" {
-			st.Fatalf("unexpected text: %q", reported.Error())
-		}
+		assertPushStatusError(st, reported, expected)
 	}
+}
+
+func assertPushStatusError(st *testing.T, err error, expected metrics.PushStatusError) {
+	st.Helper()
+
+	var statusErr metrics.PushStatusError
+
+	if errors.As(err, &statusErr) && statusErr == expected {
+		if err.Error() == "push request failed\nstatus 400: \"reply\"" {
+			return
+		}
+
+		st.Fatalf("unexpected text: %q", err.Error())
+	}
+
+	st.Fatalf("reported = %v, want %v", err, expected)
 }
 
 func runGroupDeletion(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, _ *metrics.Counter) {
@@ -2508,6 +2606,55 @@ func runPushOnDemand(st *testing.T, gateway *testGateway, pusher *metrics.Pusher
 	jobs.Inc()
 	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
 	gateway.assertRequests(st, expectPush("1"), expectPush("2"))
+}
+
+func runRepeatedShutdown(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, jobs *metrics.Counter) {
+	st.Helper()
+
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
+	jobs.Inc()
+	assertErrorIs(st, pusher.OnShutdown(st.Context()), nil)
+	gateway.assertRequests(st, expectPush("1"))
+}
+
+func runShutdownCanceledAfterStop(st *testing.T, gateway *testGateway, pusher *metrics.Pusher, _ *metrics.Counter) {
+	st.Helper()
+
+	const attemptCount = 20
+
+	ctx, cancel := context.WithCancel(st.Context())
+	cancel()
+
+	assertCanceledPush := func(target *metrics.Pusher) {
+		err := target.OnShutdown(ctx)
+		assertErrorIs(st, err, metrics.ErrPushRequest)
+		assertErrorIs(st, err, context.Canceled)
+
+		if errors.Is(err, metrics.ErrPushNotStopped) {
+			st.Fatalf("already stopped pusher returned ErrPushNotStopped: %v", err)
+		}
+	}
+
+	assertCanceledPush(pusher)
+
+	config := newTestPushConfig(gateway)
+
+	config.Interval = 0
+	config.ReportError = nil
+
+	for range attemptCount {
+		next, err := metrics.NewPusher(st.Context(), metrics.NewRegistry(), config)
+		assertErrorIs(st, err, nil)
+		assertCanceledPush(next)
+	}
+}
+
+func registerOperationErr(name, help string, buckets []float64) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewOperation(name, help, buckets)
+
+		return err
+	}
 }
 
 func TestPusherGroupURL(t *testing.T) {
@@ -2647,9 +2794,15 @@ func TestPusherConfigValidation(t *testing.T) {
 			_, err := metrics.NewPusher(tt.Context(), metrics.NewRegistry(), config)
 			assertErrorIs(tt, err, metrics.ErrInvalidPushConfig)
 
-			if !errors.As(err, &configErr) || configErr != test.expected || strings.Contains(err.Error(), "secret") {
-				tt.Fatalf("err = %v, want %+v", err, test.expected)
+			if strings.Contains(err.Error(), "secret") {
+				tt.Fatalf("err = %v leaked password", err)
 			}
+
+			if errors.As(err, &configErr) && configErr == test.expected {
+				return
+			}
+
+			tt.Fatalf("err = %v, want %+v", err, test.expected)
 		})
 	}
 }

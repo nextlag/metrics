@@ -1,6 +1,9 @@
 package metrics
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 const (
 	durationSuffix  = "_duration_seconds"
@@ -15,6 +18,10 @@ type Operation struct {
 }
 
 func (r *Registry) NewOperation(name, help string, buckets []float64) (operation *Operation, err error) {
+	if name == "" {
+		return nil, errors.Join(MetricError{Metric: name}, ErrInvalidName)
+	}
+
 	durations, err := r.NewHistogramVec(name+durationSuffix, help, buckets, resultLabelName)
 	if err != nil {
 		return nil, err
