@@ -1,0 +1,134 @@
+version: "2"
+run:
+  concurrency: 4
+  issues-exit-code: 1
+  tests: true
+  allow-parallel-runners: true
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - unused
+    - staticcheck
+    - wsl_v5
+    - contextcheck
+    - copyloopvar
+    - dupl
+    - err113
+    - errname
+    - exhaustive
+    - forbidigo
+    - funlen
+    - gocognit
+    - lll
+    - noinlineerr
+    - nlreturn
+    - nilerr
+    - nilnesserr
+    - nilnil
+    - perfsprint
+    - nestif
+    - revive
+    - tparallel
+  disable:
+    - whitespace
+  settings:
+    govet:
+      enable:
+        - shadow
+    wsl_v5:
+      allow-first-in-block: false
+      allow-whole-block: true
+      branch-max-lines: 4
+      case-max-lines: 2
+      default: all
+      enable:
+        - assign
+        - branch
+        - decl
+        - defer
+        - expr
+        - for
+        - go
+        - if
+        - inc-dec
+        - label
+        - range
+        - return
+        - select
+        - send
+        - switch
+        - type-switch
+        - append
+        - assign-exclusive
+        - assign-expr
+        - err
+        - leading-whitespace
+        - trailing-whitespace
+    staticcheck:
+      checks:
+        - ST1003
+        - ST1005
+        - ST1006
+        - ST1008
+        - ST1011
+        - ST1012
+        - ST1013
+        - ST1015
+        - ST1016
+        - ST1017
+        - ST1018
+        - ST1019
+        - ST1020
+        - ST1021
+        - ST1022
+        - ST1023
+    exhaustive:
+      default-signifies-exhaustive: true
+    forbidigo:
+      forbid:
+        - pattern: '^fmt\.Errorf$'
+          msg: "use errors.Join with typed or sentinel errors from errors.go"
+        - pattern: '^slog\.Any$'
+          msg: "avoid slog.Any except for empty interfaces"
+        - pattern: '^time\.After$'
+          msg: "reuse time.NewTimer with Reset and Stop instead of time.After"
+    gocognit:
+      min-complexity: 15
+    revive:
+      rules:
+        - name: superfluous-else
+        - name: indent-error-flow
+        - name: early-return
+    funlen:
+      lines: 100
+      statements: 50
+      ignore-comments: true
+    dupl:
+      threshold: 100
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - lll
+        source: '.*// '
+    paths:
+      - "vendor"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - "vendor"
