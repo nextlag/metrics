@@ -1,0 +1,1596 @@
+package metrics_test
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/nextlag/metrics"
+)
+
+const expectedContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+var errTestWrite = errors.New("write failed")
+
+type testFailWriter struct {
+	err error
+}
+
+func (w testFailWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+type testFailResponseWriter struct {
+	header         http.Header
+	writeHeaderCnt int
+	lastStatus     int
+	err            error
+}
+
+func newTestFailResponseWriter(err error) *testFailResponseWriter {
+	return &testFailResponseWriter{
+		header: make(http.Header),
+		err:    err,
+	}
+}
+
+func (w *testFailResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *testFailResponseWriter) WriteHeader(statusCode int) {
+	w.writeHeaderCnt++
+
+	w.lastStatus = statusCode
+}
+
+func (w *testFailResponseWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+func TestRegistryNameValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		register    func(reg *metrics.Registry) error
+		expectedErr error
+	}{
+		{
+			name:        "empty_metric_name",
+			register:    registerCounterErr("", "help"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "metric_name_starts_with_digit",
+			register:    registerCounterErr("1requests", "help"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "metric_name_with_dash",
+			register:    registerCounterErr("http-requests", "help"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "valid_metric_name_with_colon",
+			register:    registerCounterErr(":http_requests:total_1", "help"),
+			expectedErr: nil,
+		},
+		{
+			name:        "invalid_gauge_name",
+			register:    registerGaugeErr("bad-gauge", "help"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "invalid_gauge_vec_name",
+			register:    registerGaugeVecErr("bad-vec", "help", "k"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "invalid_histogram_name",
+			register:    registerHistogramErr("bad-hist", "help", []float64{0.1}),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "invalid_histogram_vec_name",
+			register:    registerHistogramVecErr("bad-hvec", "help", []float64{0.1}, "k"),
+			expectedErr: metrics.ErrInvalidName,
+		},
+		{
+			name:        "duplicate_metric_name_same_type",
+			register:    registerDuplicateCounter,
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name:        "duplicate_metric_name_different_type",
+			register:    registerDuplicateCrossType,
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			err := test.register(reg)
+			assertErrorIs(tt, err, test.expectedErr)
+		})
+	}
+}
+
+func TestRegistryHistogramSeriesCollisionsAndZeroValue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		run         func() error
+		expectedErr error
+	}{
+		{
+			name:        "counter_collides_with_histogram_count",
+			run:         registerCollisionHistThenCounter("dur", "dur_count"),
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name:        "counter_collides_with_histogram_sum",
+			run:         registerCollisionHistThenCounter("dur", "dur_sum"),
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name:        "counter_collides_with_histogram_bucket",
+			run:         registerCollisionHistThenCounter("dur", "dur_bucket"),
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name:        "histogram_collides_with_existing_counter_count",
+			run:         registerCollisionCounterThenHist("dur_count", "dur"),
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name:        "histogram_vec_collides_with_existing_gauge_sum",
+			run:         registerCollisionGaugeThenHistVec("dur_sum", "dur"),
+			expectedErr: metrics.ErrDuplicateMetric,
+		},
+		{
+			name: "zero_value_registry_registers_and_exports",
+			run: func() error {
+				var reg metrics.Registry
+
+				counter, err := reg.NewCounter("zero_reg_total", "Works without NewRegistry")
+				if err != nil {
+					return err
+				}
+
+				counter.Inc()
+
+				var buf bytes.Buffer
+
+				return reg.WritePrometheus(&buf)
+			},
+			expectedErr: nil,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			err := test.run()
+			assertErrorIs(tt, err, test.expectedErr)
+		})
+	}
+}
+
+func TestRegistryLabelAndBucketValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		register    func(reg *metrics.Registry) error
+		expectedErr error
+	}{
+		{
+			name:        "empty_label_list",
+			register:    registerCounterVecErr("req_total", "help"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "empty_label_name",
+			register:    registerCounterVecErr("req_total", "help", ""),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "label_starts_with_digit",
+			register:    registerCounterVecErr("req_total", "help", "1method"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "label_with_colon",
+			register:    registerCounterVecErr("req_total", "help", "http:method"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "label_with_reserved_prefix",
+			register:    registerCounterVecErr("req_total", "help", "__name__"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "duplicate_label_names",
+			register:    registerCounterVecErr("req_total", "help", "method", "method"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "histogram_vec_reserved_le_label",
+			register:    registerHistogramVecErr("lat_sec", "help", []float64{0.1}, "method", "le"),
+			expectedErr: metrics.ErrInvalidLabel,
+		},
+		{
+			name:        "counter_vec_allows_le_label",
+			register:    registerCounterVecErr("req_total", "help", "le"),
+			expectedErr: nil,
+		},
+		{
+			name:        "empty_histogram_buckets",
+			register:    registerHistogramErr("lat_sec", "help", nil),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+		{
+			name:        "unsorted_histogram_buckets",
+			register:    registerHistogramErr("lat_sec", "help", []float64{0.5, 0.1}),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+		{
+			name:        "duplicate_histogram_buckets",
+			register:    registerHistogramErr("lat_sec", "help", []float64{0.1, 0.1}),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+		{
+			name:        "nan_histogram_bucket",
+			register:    registerHistogramErr("lat_sec", "help", []float64{math.NaN()}),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+		{
+			name:        "inf_histogram_bucket",
+			register:    registerHistogramErr("lat_sec", "help", []float64{0.1, math.Inf(1)}),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+		{
+			name:        "neg_inf_histogram_bucket",
+			register:    registerHistogramErr("lat_sec", "help", []float64{math.Inf(-1), 0.1}),
+			expectedErr: metrics.ErrInvalidBuckets,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			err := test.register(reg)
+			assertErrorIs(tt, err, test.expectedErr)
+		})
+	}
+}
+
+func TestCounterAndVec(t *testing.T) {
+	t.Parallel()
+
+	long128 := strings.Repeat("b", 128)
+	long200 := strings.Repeat("a", 200)
+
+	tests := []struct {
+		name           string
+		run            func(tt *testing.T, reg *metrics.Registry)
+		expectedOutput string
+	}{
+		{
+			name: "static_counter_inc_and_add",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				counter := mustCounter(tt, reg, "jobs_total", "Total jobs")
+				counter.Inc()
+				counter.Add(4)
+				counter.Add(0)
+			},
+			expectedOutput: "# HELP jobs_total Total jobs\n# TYPE jobs_total counter\njobs_total 5\n",
+		},
+		{
+			name: "counter_vec_caches_series_and_avoids_key_collisions",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				vec := mustCounterVec(tt, reg, "rpc_total", "RPC calls", "a", "b")
+
+				first := mustCounterSeries(tt, vec, "x:y", "z")
+				again := mustCounterSeries(tt, vec, "x:y", "z")
+				other := mustCounterSeries(tt, vec, "x", "y:z")
+				nulSeries := mustCounterSeries(tt, vec, "x\x00y", "z")
+
+				first.Inc()
+				again.Add(2)
+				other.Inc()
+				nulSeries.Add(5)
+			},
+			expectedOutput: "" +
+				"# HELP rpc_total RPC calls\n" +
+				"# TYPE rpc_total counter\n" +
+				"rpc_total{a=\"x\",b=\"y:z\"} 1\n" +
+				"rpc_total{a=\"x\x00y\",b=\"z\"} 5\n" +
+				"rpc_total{a=\"x:y\",b=\"z\"} 3\n",
+		},
+		{
+			name: "counter_vec_varint_boundaries_and_value_slice_isolation",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				vec := mustCounterVec(tt, reg, "varint_total", "", "k1", "k2")
+
+				input := []string{long128, "short"}
+				mustCounterSeries(tt, vec, input...).Inc()
+
+				input[0] = "mutated"
+
+				mustCounterSeries(tt, vec, long128, "short").Inc()
+				mustCounterSeries(tt, vec, long200, long200).Add(3)
+				mustCounterSeries(tt, vec, long200, long200).Inc()
+			},
+			expectedOutput: "" +
+				"# TYPE varint_total counter\n" +
+				"varint_total{k1=\"" + long200 + "\",k2=\"" + long200 + "\"} 4\n" +
+				"varint_total{k1=\"" + long128 + "\",k2=\"short\"} 2\n",
+		},
+		{
+			name: "counter_vec_label_count_mismatch",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				vec := mustCounterVec(tt, reg, "http_total", "", "method", "code")
+
+				_, err := vec.With("GET")
+				assertErrorIs(tt, err, metrics.ErrLabelCount)
+
+				_, err = vec.With("GET", "200", "extra")
+				assertErrorIs(tt, err, metrics.ErrLabelCount)
+			},
+			expectedOutput: "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			test.run(tt, reg)
+			assertPrometheusOutput(tt, reg, test.expectedOutput)
+		})
+	}
+}
+
+func TestGaugeAndVec(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		run            func(tt *testing.T, reg *metrics.Registry)
+		expectedOutput string
+	}{
+		{
+			name: "static_gauge_set_inc_dec_add",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				gauge := mustGauge(tt, reg, "temp_c", "Current temperature")
+				gauge.Set(10.5)
+				gauge.Inc()
+				gauge.Dec()
+				gauge.Dec()
+				gauge.Add(-12)
+			},
+			expectedOutput: "# HELP temp_c Current temperature\n# TYPE temp_c gauge\ntemp_c -2.5\n",
+		},
+		{
+			name: "gauge_special_float_values",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				vec := mustGaugeVec(tt, reg, "special_val", "", "kind")
+				mustGaugeSeries(tt, vec, "pos_inf").Set(math.Inf(1))
+				mustGaugeSeries(tt, vec, "neg_inf").Set(math.Inf(-1))
+				mustGaugeSeries(tt, vec, "nan").Set(math.NaN())
+			},
+			expectedOutput: "" +
+				"# TYPE special_val gauge\n" +
+				"special_val{kind=\"nan\"} NaN\n" +
+				"special_val{kind=\"neg_inf\"} -Inf\n" +
+				"special_val{kind=\"pos_inf\"} +Inf\n",
+		},
+		{
+			name: "gauge_vec_series_and_label_mismatch",
+			run: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				vec := mustGaugeVec(tt, reg, "queue_size", "Queue size", "name")
+
+				_, err := vec.With()
+				assertErrorIs(tt, err, metrics.ErrLabelCount)
+
+				mustGaugeSeries(tt, vec, "emails").Set(3)
+				mustGaugeSeries(tt, vec, "emails").Add(1.5)
+				mustGaugeSeries(tt, vec, "alerts").Inc()
+			},
+			expectedOutput: "" +
+				"# HELP queue_size Queue size\n" +
+				"# TYPE queue_size gauge\n" +
+				"queue_size{name=\"alerts\"} 1\n" +
+				"queue_size{name=\"emails\"} 4.5\n",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			test.run(tt, reg)
+			assertPrometheusOutput(tt, reg, test.expectedOutput)
+		})
+	}
+}
+
+func TestHistogramAndVec(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		run            func(tt *testing.T, reg *metrics.Registry)
+		expectedOutput string
+	}{
+		{
+			name: "static_histogram_boundaries_nan_and_bucket_copy",
+			run:  runStaticHistogramCase,
+			expectedOutput: "" +
+				"# HELP req_seconds Latency\n" +
+				"# TYPE req_seconds histogram\n" +
+				"req_seconds_bucket{le=\"0.1\"} 2\n" +
+				"req_seconds_bucket{le=\"0.5\"} 3\n" +
+				"req_seconds_bucket{le=\"1\"} 3\n" +
+				"req_seconds_bucket{le=\"+Inf\"} 4\n" +
+				"req_seconds_sum 3.15\n" +
+				"req_seconds_count 4\n",
+		},
+		{
+			name: "empty_and_negative_bucket_histogram",
+			run:  runEmptyAndNegativeHistogramCase,
+			expectedOutput: "" +
+				"# TYPE a_empty histogram\n" +
+				"a_empty_bucket{le=\"1\"} 0\n" +
+				"a_empty_bucket{le=\"+Inf\"} 0\n" +
+				"a_empty_sum 0\n" +
+				"a_empty_count 0\n" +
+				"# TYPE b_neg histogram\n" +
+				"b_neg_bucket{le=\"-1\"} 1\n" +
+				"b_neg_bucket{le=\"0\"} 2\n" +
+				"b_neg_bucket{le=\"1\"} 2\n" +
+				"b_neg_bucket{le=\"+Inf\"} 2\n" +
+				"b_neg_sum -2\n" +
+				"b_neg_count 2\n",
+		},
+		{
+			name: "default_duration_buckets_returns_fresh_copy",
+			run:  runDefaultDurationBucketsCase,
+			expectedOutput: "" +
+				"# TYPE dur_sec histogram\n" +
+				"dur_sec_bucket{le=\"0.005\"} 1\n" +
+				"dur_sec_bucket{le=\"0.01\"} 1\n" +
+				"dur_sec_bucket{le=\"+Inf\"} 1\n" +
+				"dur_sec_sum 0.005\n" +
+				"dur_sec_count 1\n",
+		},
+		{
+			name: "histogram_vec_series_and_label_mismatch",
+			run:  runHistogramVecCase,
+			expectedOutput: "" +
+				"# HELP db_seconds DB latency\n" +
+				"# TYPE db_seconds histogram\n" +
+				"db_seconds_bucket{op=\"insert\",le=\"0.1\"} 0\n" +
+				"db_seconds_bucket{op=\"insert\",le=\"1\"} 0\n" +
+				"db_seconds_bucket{op=\"insert\",le=\"+Inf\"} 1\n" +
+				"db_seconds_sum{op=\"insert\"} 2\n" +
+				"db_seconds_count{op=\"insert\"} 1\n" +
+				"db_seconds_bucket{op=\"select\",le=\"0.1\"} 1\n" +
+				"db_seconds_bucket{op=\"select\",le=\"1\"} 1\n" +
+				"db_seconds_bucket{op=\"select\",le=\"+Inf\"} 1\n" +
+				"db_seconds_sum{op=\"select\"} 0.1\n" +
+				"db_seconds_count{op=\"select\"} 1\n",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			test.run(tt, reg)
+			assertPrometheusOutput(tt, reg, test.expectedOutput)
+		})
+	}
+}
+
+func runStaticHistogramCase(tt *testing.T, reg *metrics.Registry) {
+	tt.Helper()
+
+	buckets := []float64{0.1, 0.5, 1}
+	hist := mustHistogram(tt, reg, "req_seconds", "Latency", buckets)
+
+	buckets[0] = 999
+
+	hist.Observe(0.05)
+	hist.Observe(0.1)
+	hist.Observe(0.5)
+	hist.Observe(2.5)
+	hist.Observe(math.NaN())
+}
+
+func runEmptyAndNegativeHistogramCase(tt *testing.T, reg *metrics.Registry) {
+	tt.Helper()
+
+	mustHistogram(tt, reg, "a_empty", "", []float64{1})
+
+	neg := mustHistogram(tt, reg, "b_neg", "", []float64{-1, 0, 1})
+	neg.Observe(-2)
+	neg.Observe(0)
+}
+
+func runDefaultDurationBucketsCase(tt *testing.T, reg *metrics.Registry) {
+	tt.Helper()
+
+	first := metrics.DefaultDurationBuckets()
+
+	first[0] = 999
+
+	second := metrics.DefaultDurationBuckets()
+	if second[0] == 999 {
+		tt.Fatal("DefaultDurationBuckets returned shared slice")
+	}
+
+	hist := mustHistogram(tt, reg, "dur_sec", "", second[:2])
+	hist.Observe(0.005)
+}
+
+func runHistogramVecCase(tt *testing.T, reg *metrics.Registry) {
+	tt.Helper()
+
+	vec := mustHistogramVec(tt, reg, "db_seconds", "DB latency", []float64{0.1, 1}, "op")
+
+	_, err := vec.With("select", "extra")
+	assertErrorIs(tt, err, metrics.ErrLabelCount)
+
+	mustHistogramSeries(tt, vec, "select").Observe(0.1)
+	mustHistogramSeries(tt, vec, "insert").Observe(2)
+}
+
+func TestWritePrometheus(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		setup          func(tt *testing.T, reg *metrics.Registry)
+		failWriter     bool
+		expectedOutput string
+		expectedErr    error
+	}{
+		{
+			name:           "empty_registry_produces_empty_output",
+			setup:          func(_ *testing.T, _ *metrics.Registry) {},
+			expectedOutput: "",
+		},
+		{
+			name:  "all_six_family_types_sorted_and_empty_vecs_skipped",
+			setup: setupAllFamilyTypes,
+			expectedOutput: "" +
+				"# TYPE m1_counter counter\n" +
+				"m1_counter 1\n" +
+				"# HELP m2_cvec line1\\nline2\\\\end\n" +
+				"# TYPE m2_cvec counter\n" +
+				"m2_cvec{path=\"/a\\\"b\\\\c\\nd\"} 1\n" +
+				"# TYPE m3_gauge gauge\n" +
+				"m3_gauge 2\n" +
+				"# TYPE m4_gvec gauge\n" +
+				"m4_gvec{k=\"v\"} 3\n" +
+				"# TYPE m5_hist histogram\n" +
+				"m5_hist_bucket{le=\"1\"} 1\n" +
+				"m5_hist_bucket{le=\"+Inf\"} 1\n" +
+				"m5_hist_sum 0.5\n" +
+				"m5_hist_count 1\n" +
+				"# TYPE m6_hvec histogram\n" +
+				"m6_hvec_bucket{k=\"v\",le=\"1\"} 1\n" +
+				"m6_hvec_bucket{k=\"v\",le=\"+Inf\"} 1\n" +
+				"m6_hvec_sum{k=\"v\"} 0.25\n" +
+				"m6_hvec_count{k=\"v\"} 1\n",
+		},
+		{
+			name: "oversized_output_releases_buffer_cleanly",
+			setup: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				help := strings.Repeat("x", 1<<20)
+				mustCounter(tt, reg, "big_metric", help).Inc()
+
+				got := scrapePrometheus(tt, reg)
+				if !strings.HasSuffix(got, "big_metric 1\n") {
+					tt.Fatalf("unexpected oversized scrape tail: %q", got[len(got)-32:])
+				}
+			},
+			expectedOutput: "# HELP big_metric " + strings.Repeat("x", 1<<20) +
+				"\n# TYPE big_metric counter\nbig_metric 1\n",
+		},
+		{
+			name: "writer_error_returned_directly",
+			setup: func(tt *testing.T, reg *metrics.Registry) {
+				tt.Helper()
+
+				mustCounter(tt, reg, "req_total", "Total").Inc()
+			},
+			failWriter:  true,
+			expectedErr: errTestWrite,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			test.setup(tt, reg)
+
+			if test.failWriter {
+				err := reg.WritePrometheus(testFailWriter{err: errTestWrite})
+				assertErrorIs(tt, err, test.expectedErr)
+
+				return
+			}
+
+			assertPrometheusOutput(tt, reg, test.expectedOutput)
+		})
+	}
+}
+
+func TestHandler(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		method         string
+		failWrite      bool
+		expectedStatus int
+		expectedType   string
+		expectedBody   string
+	}{
+		{
+			name:           "get_returns_prometheus_metrics",
+			method:         http.MethodGet,
+			expectedStatus: http.StatusOK,
+			expectedType:   expectedContentType,
+			expectedBody:   "# HELP up Service up\n# TYPE up gauge\nup 1\n",
+		},
+		{
+			name:           "head_returns_headers_without_body",
+			method:         http.MethodHead,
+			expectedStatus: http.StatusOK,
+			expectedType:   expectedContentType,
+			expectedBody:   "",
+		},
+		{
+			name:           "post_returns_method_not_allowed",
+			method:         http.MethodPost,
+			expectedStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:           "put_returns_method_not_allowed",
+			method:         http.MethodPut,
+			expectedStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:         "write_error_does_not_overwrite_headers_with_500",
+			method:       http.MethodGet,
+			failWrite:    true,
+			expectedType: expectedContentType,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			reg := metrics.NewRegistry()
+			mustGauge(tt, reg, "up", "Service up").Set(1)
+
+			req := httptest.NewRequestWithContext(tt.Context(), test.method, "/metrics", http.NoBody)
+
+			if test.failWrite {
+				assertHandlerFailWrite(tt, reg, req, test.expectedType)
+
+				return
+			}
+
+			assertHandlerResponse(tt, reg, req, test.expectedStatus, test.expectedType, test.expectedBody)
+		})
+	}
+}
+
+func assertHandlerFailWrite(tt *testing.T, reg *metrics.Registry, req *http.Request, expectedType string) {
+	tt.Helper()
+
+	failResp := newTestFailResponseWriter(errTestWrite)
+	reg.Handler().ServeHTTP(failResp, req)
+
+	if failResp.writeHeaderCnt != 0 {
+		tt.Fatalf("WriteHeader called %d times on write error, want 0", failResp.writeHeaderCnt)
+	}
+
+	if failResp.Header().Get("Content-Type") != expectedType {
+		tt.Fatalf("content-type = %q, want %q", failResp.Header().Get("Content-Type"), expectedType)
+	}
+}
+
+func assertHandlerResponse(
+	tt *testing.T,
+	reg *metrics.Registry,
+	req *http.Request,
+	expectedStatus int,
+	expectedType, expectedBody string,
+) {
+	tt.Helper()
+
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != expectedStatus {
+		tt.Fatalf("status = %d, want %d", rec.Code, expectedStatus)
+	}
+
+	if expectedType != "" && rec.Header().Get("Content-Type") != expectedType {
+		tt.Fatalf("content-type = %q, want %q", rec.Header().Get("Content-Type"), expectedType)
+	}
+
+	if expectedStatus == http.StatusOK && rec.Body.String() != expectedBody {
+		tt.Fatalf("body = %q, want %q", rec.Body.String(), expectedBody)
+	}
+}
+
+func TestConcurrentUpdatesAndExport(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		workerCount    int
+		iterationCount int
+		checkFunc      func(tt *testing.T, workerCount, iterationCount int)
+	}{
+		{
+			name:           "concurrent_counter_gauge_and_scrape",
+			workerCount:    8,
+			iterationCount: 200,
+			checkFunc:      runConcurrentCounterAndGauge,
+		},
+		{
+			name:           "concurrent_histogram_monotonic_buckets",
+			workerCount:    8,
+			iterationCount: 200,
+			checkFunc:      runConcurrentHistogram,
+		},
+		{
+			name:           "concurrent_same_new_series_creation",
+			workerCount:    16,
+			iterationCount: 100,
+			checkFunc:      runConcurrentSameSeriesCreation,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			test.checkFunc(tt, test.workerCount, test.iterationCount)
+		})
+	}
+}
+
+func BenchmarkCounterInc(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	counter, err := reg.NewCounter("bench_counter", "Bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		counter.Inc()
+	}
+}
+
+func BenchmarkCounterIncParallel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	counter, err := reg.NewCounter("bench_counter_par", "Bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			counter.Inc()
+		}
+	})
+}
+
+func BenchmarkGaugeSet(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	gauge, err := reg.NewGauge("bench_gauge", "Bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		gauge.Set(42.5)
+	}
+}
+
+func BenchmarkGaugeAddParallel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	gauge, err := reg.NewGauge("bench_gauge_par", "Bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			gauge.Add(1)
+		}
+	})
+}
+
+func BenchmarkHistogramObserve(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	hist, err := reg.NewHistogram("bench_hist", "Bench", metrics.DefaultDurationBuckets())
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		hist.Observe(0.123)
+	}
+}
+
+func BenchmarkHistogramObserveParallel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	hist, err := reg.NewHistogram("bench_hist_par", "Bench", metrics.DefaultDurationBuckets())
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			hist.Observe(0.123)
+		}
+	})
+}
+
+func BenchmarkCounterVecWithSingleLabel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	vec, err := reg.NewCounterVec("bench_vec_single", "Bench", "method")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = vec.With("GET")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		counter, withErr := vec.With("GET")
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		counter.Inc()
+	}
+}
+
+func BenchmarkCounterVecWithMultiLabel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	vec, err := reg.NewCounterVec("bench_vec_multi", "Bench", "method", "status")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = vec.With("GET", "200")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		counter, withErr := vec.With("GET", "200")
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		counter.Inc()
+	}
+}
+
+func BenchmarkCounterVecWithMultiLabelParallel(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	vec, err := reg.NewCounterVec("bench_vec_multi_par", "Bench", "method", "status")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = vec.With("GET", "200")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			counter, withErr := vec.With("GET", "200")
+			if withErr != nil {
+				b.Error(withErr)
+
+				return
+			}
+
+			counter.Inc()
+		}
+	})
+}
+
+func BenchmarkGaugeVecWith(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	vec, err := reg.NewGaugeVec("bench_gauge_vec", "Bench", "queue")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = vec.With("default")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		gauge, withErr := vec.With("default")
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		gauge.Set(10)
+	}
+}
+
+func BenchmarkHistogramVecWith(b *testing.B) {
+	reg := metrics.NewRegistry()
+
+	vec, err := reg.NewHistogramVec(
+		"bench_hist_vec",
+		"Bench",
+		metrics.DefaultDurationBuckets(),
+		"method",
+		"route",
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = vec.With("GET", "/api/v1/items")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		hist, withErr := vec.With("GET", "/api/v1/items")
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		hist.Observe(0.123)
+	}
+}
+
+func BenchmarkWritePrometheus(b *testing.B) {
+	reg := newBenchmarkRegistry(b)
+
+	var buf bytes.Buffer
+
+	err := reg.WritePrometheus(&buf)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		buf.Reset()
+
+		writeErr := reg.WritePrometheus(&buf)
+		if writeErr != nil {
+			b.Fatal(writeErr)
+		}
+	}
+}
+
+func newBenchmarkRegistry(b *testing.B) *metrics.Registry {
+	b.Helper()
+
+	reg := metrics.NewRegistry()
+
+	counterVec, err := reg.NewCounterVec("http_requests_total", "Total HTTP requests", "method", "status")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	gaugeVec, err := reg.NewGaugeVec("worker_in_flight", "Active worker jobs", "pool")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	histVec, err := reg.NewHistogramVec(
+		"http_request_duration_seconds",
+		"HTTP request latency",
+		metrics.DefaultDurationBuckets(),
+		"method",
+		"route",
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for idx := range 10 {
+		code := strconv.Itoa(200 + idx)
+
+		counter, withErr := counterVec.With("GET", code)
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		counter.Add(uint64(idx + 1))
+	}
+
+	for idx := range 5 {
+		pool := "pool_" + strconv.Itoa(idx)
+
+		gauge, withErr := gaugeVec.With(pool)
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		gauge.Set(float64(idx))
+
+		hist, withErr := histVec.With("GET", "/api/"+pool)
+		if withErr != nil {
+			b.Fatal(withErr)
+		}
+
+		hist.Observe(0.05 * float64(idx+1))
+	}
+
+	return reg
+}
+
+func setupAllFamilyTypes(tt *testing.T, reg *metrics.Registry) {
+	tt.Helper()
+
+	mustCounterVec(tt, reg, "z_unused_cvec", "Skipped", "k")
+	mustGaugeVec(tt, reg, "z_unused_gvec", "Skipped", "k")
+	mustHistogramVec(tt, reg, "z_unused_hvec", "Skipped", []float64{1}, "k")
+
+	mustHistogramSeries(tt, mustHistogramVec(tt, reg, "m6_hvec", "", []float64{1}, "k"), "v").Observe(0.25)
+	mustHistogram(tt, reg, "m5_hist", "", []float64{1}).Observe(0.5)
+	mustGaugeSeries(tt, mustGaugeVec(tt, reg, "m4_gvec", "", "k"), "v").Set(3)
+	mustGauge(tt, reg, "m3_gauge", "").Set(2)
+	mustCounterSeries(tt, mustCounterVec(tt, reg, "m2_cvec", "line1\nline2\\end", "path"), `/a"b\c`+"\nd").Inc()
+	mustCounter(tt, reg, "m1_counter", "").Inc()
+}
+
+func runConcurrentCounterAndGauge(tt *testing.T, workerCount, iterationCount int) {
+	tt.Helper()
+
+	reg := metrics.NewRegistry()
+	counter := mustCounter(tt, reg, "c_total", "Counter")
+	counterVec := mustCounterVec(tt, reg, "cv_total", "CounterVec", "worker", "kind")
+	gauge := mustGauge(tt, reg, "g_val", "Gauge")
+
+	var wg sync.WaitGroup
+
+	for workerID := range workerCount {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			runCounterGaugeWorker(tt, reg, counter, counterVec, gauge, id, iterationCount)
+		}(workerID)
+	}
+
+	wg.Wait()
+
+	total := workerCount * iterationCount
+	output := scrapePrometheus(tt, reg)
+	expectedCounter := "c_total " + strconv.Itoa(total)
+	expectedGauge := "g_val " + strconv.Itoa(total)
+
+	if !strings.Contains(output, expectedCounter) {
+		tt.Fatalf("missing %q in:\n%s", expectedCounter, output)
+	}
+
+	if !strings.Contains(output, expectedGauge) {
+		tt.Fatalf("missing %q in:\n%s", expectedGauge, output)
+	}
+}
+
+func runCounterGaugeWorker(
+	tt *testing.T,
+	reg *metrics.Registry,
+	counter *metrics.Counter,
+	counterVec *metrics.CounterVec,
+	gauge *metrics.Gauge,
+	id, iterationCount int,
+) {
+	tt.Helper()
+
+	labelID := strconv.Itoa(id)
+
+	for step := range iterationCount {
+		counter.Inc()
+		gauge.Add(1)
+
+		series, err := counterVec.With(labelID, "ok")
+		if err != nil {
+			tt.Errorf("unexpected With error: %v", err)
+
+			return
+		}
+
+		series.Inc()
+
+		if step%25 == 0 {
+			var buf bytes.Buffer
+
+			err = reg.WritePrometheus(&buf)
+			if err != nil {
+				tt.Errorf("unexpected scrape error: %v", err)
+
+				return
+			}
+		}
+	}
+}
+
+func runConcurrentHistogram(tt *testing.T, workerCount, iterationCount int) {
+	tt.Helper()
+
+	reg := metrics.NewRegistry()
+	hist := mustHistogram(tt, reg, "h_sec", "Hist", metrics.DefaultDurationBuckets())
+	handler := reg.Handler()
+
+	var wg sync.WaitGroup
+
+	for workerID := range workerCount {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			for step := range iterationCount {
+				hist.Observe(float64((id+step)%12) * 0.1)
+
+				if step%20 == 0 {
+					req := httptest.NewRequestWithContext(tt.Context(), http.MethodGet, "/metrics", http.NoBody)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					assertMonotonicBuckets(tt, rec.Body.String())
+				}
+			}
+		}(workerID)
+	}
+
+	wg.Wait()
+
+	output := scrapePrometheus(tt, reg)
+	assertMonotonicBuckets(tt, output)
+
+	expectedCount := "h_sec_count " + strconv.Itoa(workerCount*iterationCount)
+	if !strings.Contains(output, expectedCount) {
+		tt.Fatalf("missing %q in:\n%s", expectedCount, output)
+	}
+}
+
+func runConcurrentSameSeriesCreation(tt *testing.T, workerCount, iterationCount int) {
+	tt.Helper()
+
+	reg := metrics.NewRegistry()
+	vec := mustCounterVec(tt, reg, "shared_total", "", "method", "route")
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	for range workerCount {
+		wg.Go(func() {
+			<-start
+
+			for range iterationCount {
+				series, err := vec.With("GET", "/shared")
+				if err != nil {
+					tt.Errorf("unexpected With error: %v", err)
+
+					return
+				}
+
+				series.Inc()
+			}
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	expected := "# TYPE shared_total counter\nshared_total{method=\"GET\",route=\"/shared\"} " +
+		strconv.Itoa(workerCount*iterationCount) + "\n"
+	assertPrometheusOutput(tt, reg, expected)
+}
+
+func assertMonotonicBuckets(tt *testing.T, output string) {
+	tt.Helper()
+
+	var prev uint64
+
+	for line := range strings.SplitSeq(output, "\n") {
+		if !strings.HasPrefix(line, "h_sec_bucket{") {
+			continue
+		}
+
+		spaceIdx := strings.LastIndexByte(line, ' ')
+		if spaceIdx < 0 {
+			tt.Fatalf("malformed bucket line: %q", line)
+		}
+
+		val, err := strconv.ParseUint(line[spaceIdx+1:], 10, 64)
+		if err != nil {
+			tt.Fatalf("invalid bucket count in %q: %v", line, err)
+		}
+
+		if val < prev {
+			tt.Fatalf("non-monotonic bucket counts: %d < %d in:\n%s", val, prev, output)
+		}
+
+		prev = val
+	}
+}
+
+func registerCounterErr(name, help string) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewCounter(name, help)
+
+		return err
+	}
+}
+
+func registerCounterVecErr(name, help string, labels ...string) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewCounterVec(name, help, labels...)
+
+		return err
+	}
+}
+
+func registerGaugeErr(name, help string) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewGauge(name, help)
+
+		return err
+	}
+}
+
+func registerGaugeVecErr(name, help string, labels ...string) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewGaugeVec(name, help, labels...)
+
+		return err
+	}
+}
+
+func registerHistogramErr(name, help string, buckets []float64) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewHistogram(name, help, buckets)
+
+		return err
+	}
+}
+
+func registerHistogramVecErr(
+	name, help string,
+	buckets []float64,
+	labels ...string,
+) func(*metrics.Registry) error {
+	return func(reg *metrics.Registry) error {
+		_, err := reg.NewHistogramVec(name, help, buckets, labels...)
+
+		return err
+	}
+}
+
+func registerDuplicateCounter(reg *metrics.Registry) error {
+	_, err := reg.NewCounter("dup_total", "First")
+	if err != nil {
+		return err
+	}
+
+	_, err = reg.NewCounter("dup_total", "Second")
+
+	return err
+}
+
+func registerDuplicateCrossType(reg *metrics.Registry) error {
+	_, err := reg.NewCounter("dup_metric", "Counter")
+	if err != nil {
+		return err
+	}
+
+	_, err = reg.NewGauge("dup_metric", "Gauge")
+
+	return err
+}
+
+func registerCollisionHistThenCounter(histName, counterName string) func() error {
+	return func() error {
+		reg := metrics.NewRegistry()
+
+		_, err := reg.NewHistogram(histName, "", []float64{0.1})
+		if err != nil {
+			return err
+		}
+
+		_, err = reg.NewCounter(counterName, "")
+
+		return err
+	}
+}
+
+func registerCollisionCounterThenHist(counterName, histName string) func() error {
+	return func() error {
+		reg := metrics.NewRegistry()
+
+		_, err := reg.NewCounter(counterName, "")
+		if err != nil {
+			return err
+		}
+
+		_, err = reg.NewHistogram(histName, "", []float64{0.1})
+
+		return err
+	}
+}
+
+func registerCollisionGaugeThenHistVec(gaugeName, histName string) func() error {
+	return func() error {
+		reg := metrics.NewRegistry()
+
+		_, err := reg.NewGauge(gaugeName, "")
+		if err != nil {
+			return err
+		}
+
+		_, err = reg.NewHistogramVec(histName, "", []float64{0.1}, "op")
+
+		return err
+	}
+}
+
+func mustCounter(tt *testing.T, reg *metrics.Registry, name, help string) *metrics.Counter {
+	tt.Helper()
+
+	counter, err := reg.NewCounter(name, help)
+	if err != nil {
+		tt.Fatalf("NewCounter(%q): %v", name, err)
+	}
+
+	return counter
+}
+
+func mustCounterVec(
+	tt *testing.T,
+	reg *metrics.Registry,
+	name, help string,
+	labels ...string,
+) *metrics.CounterVec {
+	tt.Helper()
+
+	vec, err := reg.NewCounterVec(name, help, labels...)
+	if err != nil {
+		tt.Fatalf("NewCounterVec(%q): %v", name, err)
+	}
+
+	return vec
+}
+
+func mustCounterSeries(tt *testing.T, vec *metrics.CounterVec, values ...string) *metrics.Counter {
+	tt.Helper()
+
+	counter, err := vec.With(values...)
+	if err != nil {
+		tt.Fatalf("CounterVec.With(%v): %v", values, err)
+	}
+
+	return counter
+}
+
+func mustGauge(tt *testing.T, reg *metrics.Registry, name, help string) *metrics.Gauge {
+	tt.Helper()
+
+	gauge, err := reg.NewGauge(name, help)
+	if err != nil {
+		tt.Fatalf("NewGauge(%q): %v", name, err)
+	}
+
+	return gauge
+}
+
+func mustGaugeVec(
+	tt *testing.T,
+	reg *metrics.Registry,
+	name, help string,
+	labels ...string,
+) *metrics.GaugeVec {
+	tt.Helper()
+
+	vec, err := reg.NewGaugeVec(name, help, labels...)
+	if err != nil {
+		tt.Fatalf("NewGaugeVec(%q): %v", name, err)
+	}
+
+	return vec
+}
+
+func mustGaugeSeries(tt *testing.T, vec *metrics.GaugeVec, values ...string) *metrics.Gauge {
+	tt.Helper()
+
+	gauge, err := vec.With(values...)
+	if err != nil {
+		tt.Fatalf("GaugeVec.With(%v): %v", values, err)
+	}
+
+	return gauge
+}
+
+func mustHistogram(
+	tt *testing.T,
+	reg *metrics.Registry,
+	name, help string,
+	buckets []float64,
+) *metrics.Histogram {
+	tt.Helper()
+
+	hist, err := reg.NewHistogram(name, help, buckets)
+	if err != nil {
+		tt.Fatalf("NewHistogram(%q): %v", name, err)
+	}
+
+	return hist
+}
+
+func mustHistogramVec(
+	tt *testing.T,
+	reg *metrics.Registry,
+	name, help string,
+	buckets []float64,
+	labels ...string,
+) *metrics.HistogramVec {
+	tt.Helper()
+
+	vec, err := reg.NewHistogramVec(name, help, buckets, labels...)
+	if err != nil {
+		tt.Fatalf("NewHistogramVec(%q): %v", name, err)
+	}
+
+	return vec
+}
+
+func mustHistogramSeries(tt *testing.T, vec *metrics.HistogramVec, values ...string) *metrics.Histogram {
+	tt.Helper()
+
+	hist, err := vec.With(values...)
+	if err != nil {
+		tt.Fatalf("HistogramVec.With(%v): %v", values, err)
+	}
+
+	return hist
+}
+
+func assertErrorIs(tt *testing.T, err, target error) {
+	tt.Helper()
+
+	if target == nil {
+		if err != nil {
+			tt.Fatalf("unexpected error: %v", err)
+		}
+
+		return
+	}
+
+	if !errors.Is(err, target) {
+		tt.Fatalf("err = %v, want %v", err, target)
+	}
+}
+
+func scrapePrometheus(tt *testing.T, reg *metrics.Registry) string {
+	tt.Helper()
+
+	var buf bytes.Buffer
+
+	err := reg.WritePrometheus(&buf)
+	if err != nil {
+		tt.Fatalf("WritePrometheus: %v", err)
+	}
+
+	return buf.String()
+}
+
+func assertPrometheusOutput(tt *testing.T, reg *metrics.Registry, expected string) {
+	tt.Helper()
+
+	got := scrapePrometheus(tt, reg)
+	if got != expected {
+		tt.Fatalf("prometheus output mismatch:\ngot:\n%s\nwant:\n%s", got, expected)
+	}
+}
